@@ -215,12 +215,13 @@ jobs:
         provenance: mode=max
         sbom: false
         tags: ${{ steps.meta.outputs.image }}:ci-${{ github.run_id }}-${{ github.run_attempt }}
-        cache-from: type=gha,scope=docker-branch-debug-trusted
+        # Standby request refs differ; a registry cache is readable across them.
+        cache-from: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache-debug
         labels: |
           org.opencontainers.image.source=https://github.com/${{ env.CI_PRIMARY_REPOSITORY }}
           org.opencontainers.image.revision=${{ github.sha }}
           org.opencontainers.image.ref.name=debug
-        cache-to: type=gha,mode=max,scope=docker-branch-debug-trusted,ignore-error=true
+        cache-to: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache-debug,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
     - name: Resolve published debug-sha digest
       id: publish_sha
       env:
