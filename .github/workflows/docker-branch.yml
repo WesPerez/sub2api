@@ -184,6 +184,15 @@ jobs:
           echo "publisher_run_attempt=${PUBLISHER_RUN_ATTEMPT}"
         } >> "$GITHUB_OUTPUT"
         echo "Existing ${REF} has trusted SLSA provenance; recovery metadata may be reissued."
+    - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+      with:
+        go-version-file: backend/go.mod
+        check-latest: false
+        cache: true
+        cache-dependency-path: backend/go.sum
+    - name: Verify Gemini tool-history signature compatibility
+      working-directory: backend
+      run: go test ./internal/service -run '^TestEnsureGeminiChatThoughtSignatures' -count=1
     - name: Build the candidate image once
       id: push_sha
       if: steps.existing.outputs.exists != 'true'
