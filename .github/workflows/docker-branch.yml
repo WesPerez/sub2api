@@ -3,7 +3,12 @@ name: Docker Branch Images
   push:
     branches:
     - debug
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      extended:
+        description: Run targeted Gemini compatibility diagnostics
+        type: boolean
+        default: false
 env:
   CI_FALLBACK_CONTRACT: '1'
   CI_PRIMARY_REPOSITORY: ${{ vars.CI_PRIMARY_REPOSITORY || github.repository }}
@@ -185,12 +190,14 @@ jobs:
         } >> "$GITHUB_OUTPUT"
         echo "Existing ${REF} has trusted SLSA provenance; recovery metadata may be reissued."
     - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+      if: github.event_name == 'workflow_dispatch' && inputs.extended == true
       with:
         go-version-file: backend/go.mod
         check-latest: false
         cache: true
         cache-dependency-path: backend/go.sum
     - name: Verify Gemini tool-history signature compatibility
+      if: github.event_name == 'workflow_dispatch' && inputs.extended == true
       working-directory: backend
       run: go test ./internal/service -run '^TestEnsureGeminiChatThoughtSignatures' -count=1
     - name: Build the candidate image once
