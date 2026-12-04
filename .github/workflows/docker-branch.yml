@@ -192,6 +192,9 @@ jobs:
         context: .
         file: Dockerfile
         platforms: linux/amd64
+        build-args: |
+          GOPROXY=https://proxy.golang.org,direct
+          GOSUMDB=sum.golang.org
         push: true
         provenance: mode=max
         sbom: false
