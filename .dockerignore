@@ -40,6 +40,7 @@ backend/vendor/
 
 # Test files
 *_test.go
+!backend/internal/service/gemini_reasoning_effort_test.go
 **/*.test.js
 coverage/
 .nyc_output/
