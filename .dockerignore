@@ -84,3 +84,4 @@ deploy/redis_data/
 .claude/
 issues/
 CLAUDE.md
+.ci-go-cache
