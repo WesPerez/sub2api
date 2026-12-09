@@ -457,4 +457,3 @@ jobs:
         docker buildx imagetools create --tag "$IMAGE:$SHA_TAG" "$IMAGE@$DIGEST"
         actual=$(docker buildx imagetools inspect "$IMAGE:$SHA_TAG" --format '{{json .Manifest}}' | jq -r .digest)
         test "$actual" = "$DIGEST"
-    timeout-minutes: 15
