@@ -144,7 +144,7 @@ func (k *openAICompactSSEKeepalive) beat() bool {
 		k.writer.WriteHeader(http.StatusOK)
 		k.started = true
 	}
-	n, err := k.writer.Write([]byte(": keepalive\n\n"))
+	n, err := writeOpenAIStreamKeepalive(k.writer, []byte(": keepalive\n\n"))
 	k.accounting.add(n)
 	if err != nil {
 		k.stopped = true
@@ -275,6 +275,14 @@ func (w *openAICompactKeepaliveWriter) Write(data []byte) (int, error) {
 		return 0, nil
 	}
 	return w.ResponseWriter.Write(data)
+}
+
+func (w *openAICompactKeepaliveWriter) WriteKeepalive(data []byte) (int, error) {
+	w.suspend()
+	if w.ResponseWriter == nil {
+		return 0, nil
+	}
+	return writeOpenAIStreamKeepalive(w.ResponseWriter, data)
 }
 
 func (w *openAICompactKeepaliveWriter) WriteString(s string) (int, error) {

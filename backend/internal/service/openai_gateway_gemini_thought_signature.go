@@ -24,8 +24,28 @@ func targetsGeminiAIStudio(account *Account) bool {
 	return strings.EqualFold(u.Hostname(), geminiAIStudioHost)
 }
 
+// AgentRouter exposes these Gemini models through the same OpenAI-compatible
+// function-call validator. Limit the compatibility rule to the actual model
+// and exact provider host, including model mappings resolved before this step.
+func targetsAgentRouterGemini(account *Account, body []byte) bool {
+	if account == nil || !account.IsOpenAI() || account.Type != AccountTypeAPIKey {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(account.GetOpenAIBaseURL()))
+	if err != nil || !strings.EqualFold(u.Hostname(), "agentrouter.org") {
+		return false
+	}
+	switch gjson.GetBytes(body, "model").String() {
+	case "gemini-4-neon", "gemini-4-carbon":
+		return true
+	default:
+		return false
+	}
+}
+
 // ensureGeminiChatThoughtSignatures gives every replayed assistant tool call a
-// Gemini thought signature before the request goes to AI Studio.
+// Gemini thought signature before the request goes to AI Studio or the
+// explicitly supported AgentRouter Gemini models.
 //
 // Gemini returns the signature in tool_calls[].extra_content.google, but the
 // Responses items Codex keeps have no place for it, so history comes back
@@ -37,7 +57,7 @@ func targetsGeminiAIStudio(account *Account) bool {
 // Google backend and AI Studio rejects it as "Corrupted thought signature".
 // Existing signatures are kept, and other upstreams get the body unchanged.
 func ensureGeminiChatThoughtSignatures(account *Account, body []byte) []byte {
-	if !targetsGeminiAIStudio(account) {
+	if !targetsGeminiAIStudio(account) && !targetsAgentRouterGemini(account, body) {
 		return body
 	}
 	messages := gjson.GetBytes(body, "messages")
