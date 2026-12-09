@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -184,6 +185,18 @@ func (c *trackingConcurrencyCache) CleanupStaleProcessSlots(_ context.Context, p
 func TestCleanupStaleProcessSlots_NilCache(t *testing.T) {
 	svc := &ConcurrencyService{cache: nil}
 	require.NoError(t, svc.CleanupStaleProcessSlots(context.Background()))
+}
+
+func TestProvideConcurrencyServiceStartupCleanup(t *testing.T) {
+	cfg := &config.Config{}
+	single := &trackingConcurrencyCache{}
+	ProvideConcurrencyService(single, nil, cfg)
+	require.Equal(t, RequestIDPrefix(), single.cleanupPrefix)
+
+	cfg.Gateway.Scheduling.PreserveSlotsOnStartup = true
+	shared := &trackingConcurrencyCache{}
+	ProvideConcurrencyService(shared, nil, cfg)
+	require.Empty(t, shared.cleanupPrefix)
 }
 
 func TestCleanupStaleProcessSlots_DelegatesPrefix(t *testing.T) {
