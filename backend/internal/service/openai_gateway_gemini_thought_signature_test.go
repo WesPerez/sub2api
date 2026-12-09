@@ -70,3 +70,36 @@ func TestEnsureGeminiChatThoughtSignatures_KeepsExistingAndOtherUpstreams(t *tes
 	missing := []byte(`{"model":"gemini-4-neon","messages":[{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"x","arguments":"{}"}}]}]}`)
 	require.Equal(t, string(missing), string(ensureGeminiChatThoughtSignatures(other, missing)))
 }
+
+func TestEnsureGeminiChatThoughtSignatures_AgentRouterModelScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, baseURL, model string
+		want bool
+	}{
+		{"neon", "https://agentrouter.org/", "gemini-4-neon", true},
+		{"carbon", "https://agentrouter.org/v1", "gemini-4-carbon", true},
+		{"case insensitive host", "https://AGENTROUTER.ORG/", "gemini-4-neon", true},
+		{"other model", "https://agentrouter.org/", "gpt-6.2-sol", false},
+		{"hydrogen", "https://agentrouter.org/", "gemini-4-hydrogen", false},
+		{"similar host", "https://agentrouter.org.example.com/", "gemini-4-neon", false},
+		{"different provider", "https://other.example/", "gemini-4-carbon", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+				Credentials: map[string]any{"base_url": tc.baseURL}}
+			body := []byte(`{"model":"` + tc.model + `","messages":[` +
+				`{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"codex_js","arguments":"{}"}},` +
+				`{"id":"call_b","type":"function","function":{"name":"codex_js","arguments":"{}"},"extra_content":{"google":{"thought_signature":"REAL"}}}]},` +
+				`{"role":"tool","tool_call_id":"call_a","content":"tool failed"},` +
+				`{"role":"tool","tool_call_id":"call_b","content":"ok"}]}`)
+			out := ensureGeminiChatThoughtSignatures(account, body)
+			if tc.want {
+				require.Equal(t, geminiDummyThoughtSignature, gjson.GetBytes(out, "messages.0.tool_calls.0.extra_content.google.thought_signature").String())
+			} else {
+				require.Equal(t, string(body), string(out))
+			}
+			require.Equal(t, "REAL", gjson.GetBytes(out, "messages.0.tool_calls.1.extra_content.google.thought_signature").String())
+			require.Equal(t, "call_a", gjson.GetBytes(out, "messages.1.tool_call_id").String())
+		})
+	}
+}

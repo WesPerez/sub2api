@@ -139,6 +139,21 @@ func isExplicitOpenAIModelAvailabilityMessage(value string) bool {
 			return true
 		}
 	}
+	// A named model is the subject; do not classify "model output" or an
+	// unsupported parameter as endpoint availability.
+	subject := strings.TrimPrefix(value, "the ")
+	if strings.HasPrefix(subject, "model ") {
+		named := strings.TrimPrefix(subject, "model ")
+		if len(named) > 0 && (named[0] == '"' || named[0] == '\'' || named[0] == '`') {
+			end := strings.IndexByte(named[1:], named[0])
+			if end >= 0 {
+				suffix := strings.TrimSpace(named[end+2:])
+				if strings.HasPrefix(suffix, "is not supported") || strings.HasPrefix(suffix, "is unsupported") {
+					return true
+				}
+			}
+		}
+	}
 	// OpenAI commonly identifies the missing model between the word "model"
 	// and the terminal availability phrase, for example: "The model `x` does
 	// not exist". Requiring the message to start with the model subject avoids

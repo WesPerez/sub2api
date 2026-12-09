@@ -1185,6 +1185,9 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			}
 			upstreamReq.Header.Set("Content-Type", "application/json")
 			upstreamReq.Header.Set("x-goog-api-key", apiKey)
+			if userAgent := strings.TrimSpace(account.GetCredential("user_agent")); userAgent != "" {
+				upstreamReq.Header.Set("User-Agent", userAgent)
+			}
 			return upstreamReq, "x-request-id", nil
 		}
 		requestIDHeader = "x-request-id"
