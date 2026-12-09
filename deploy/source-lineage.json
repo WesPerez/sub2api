@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "repository": "WesPerez/sub2api",
+  "equivalences": [
+    {
+      "published_revision": "ec4e446274f53437a9cb05faa4e657951072453b",
+      "checkpoint_revision": "4602f5e1a6bb232d447e5e5b640ea32b9adfaba2",
+      "tree": "af02cdb8c8c4793b6ce4667acef71fbbb7c4537d"
+    }
+  ]
+}
