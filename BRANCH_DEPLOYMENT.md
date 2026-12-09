@@ -34,6 +34,24 @@ CI 控制器请求使用完整 `request-UUID`；真实来源 run 使用纯数字
 
 当前版本与端口由 systemd、监听和发布回执核对，历史 baseline 文件不是实时依据。Sub2 生产入口通常为 `127.0.0.1:13080`，Router 正式双槽为 `13082` / `13083`。按需隔离验证选空闲端口与临时状态，不连接生产账号、不发付费 provider 请求。生产 Router 不指向 debug Sub2；Router 更新走其自己的正式发布与连接保护流程。
 
+## 发布排空与网关连续性
+
+Sub2设置 `SUB2_RELEASE_DRAIN_FILE=/run/sub2api-release/drain.json`，Router读取同一标记。更新器持正式锁创建唯一owner标记；Sub2最外层拒绝新的业务请求，已接收的HTTP/SSE/WebSocket继续结束，回环 `/internal/release-status` 提供PID、owner、在途数。Router有界等待。排空超时撤销本次标记并延期；候选迁移失败保留门禁与journal。首次旧版无接口时显式 `--bootstrap-drain`，仅阻止13080新TCP，等旧连接自然清空，不强杀。
+
+```mermaid
+flowchart LR
+  lock[正式锁与制品核验] --> gate[关闭新请求入口]
+  gate --> active{真实在途归零}
+  active -->|否且超时| defer[撤销本次门禁并延期]
+  active -->|是| stop[停写与备份]
+  stop --> migrate[切换与迁移]
+  migrate --> healthy{版本与门禁健康}
+  healthy -->|是| resume[清除本owner标记并恢复接单]
+  healthy -->|否| hold[保留数据与门禁待核]
+```
+
+HTTP Responses仅在既有安全换号条件成立后，对明确400/404模型拒绝优先选择其他API-key端点；无其他可用来源时回到同站未失败凭据。身份按协议端点识别，保留模型能力、硬粘性、取消和总尝试预算；不改账号配置。最终缺模型保留结构化错误。10分钟会话超时排除不因选号失败统计而自动放宽。
+
 ## API-Key Upstream Routing
 
 
