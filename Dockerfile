@@ -61,6 +61,7 @@ ARG GOSUMDB
 # Populated by buildx from the --platform target (e.g. linux/amd64).
 ARG TARGETOS
 ARG TARGETARCH
+ARG RESPONSES_STREAM_REGRESSION=false
 
 ENV GOPROXY=${GOPROXY}
 ENV GOSUMDB=${GOSUMDB}
@@ -85,6 +86,7 @@ COPY --from=frontend-builder /app/backend/internal/web/dist ./internal/web/dist
 # Version precedence: build arg VERSION > exact git tag > cmd/server/VERSION
 RUN --mount=type=cache,id=sub2api-gobuild,target=/root/.cache/go-build \
     go test internal/service/gemini_reasoning_effort.go internal/service/gemini_reasoning_effort_test.go && \
+    if [ "${RESPONSES_STREAM_REGRESSION}" = true ]; then sh scripts/test-responses-stream-regression.sh; fi && \
     VERSION_VALUE="${VERSION}" && \
     if [ -z "${VERSION_VALUE}" ]; then VERSION_VALUE="$(./scripts/resolve-version.sh)"; fi && \
     DATE_VALUE="${DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" && \

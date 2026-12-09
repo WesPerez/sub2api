@@ -281,7 +281,7 @@ func TestOpenAIFirstOutputBudgetWriterHeartbeatDoesNotSplitEvent(t *testing.T) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	_, err := io.WriteString(w, "event: response.output_text.delta\n")
 	require.NoError(t, err)
-	_, err = io.WriteString(w, ": keepalive\n\n")
+	_, err = writeOpenAIStreamKeepalive(w, []byte(": keepalive\n\n"))
 	require.NoError(t, err)
 	_, err = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n")
 	require.NoError(t, err)
@@ -336,7 +336,7 @@ func TestOpenAIFirstOutputBudgetWriterJSONErrorAfterHeartbeat(t *testing.T) {
 	w := newResponsesBudgetWriter(c.Writer, b, true)
 	defer func() { _ = w.stage.Close() }()
 	w.Header().Set("Content-Type", "text/event-stream")
-	_, err := io.WriteString(w, ": keepalive\n\n")
+	_, err := writeOpenAIStreamKeepalive(w, []byte(": keepalive\n\n"))
 	require.NoError(t, err)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(400)
@@ -532,4 +532,114 @@ func TestResponsesAttemptTimeoutRecordsBeforeSharedDeadline(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, rows, 1)
 	require.Contains(t, rows[0].Detail, "cancel_observed_ms=")
+}
+
+// The incident's colon begins at the file-spool boundary inside one JSON line.
+func budgetWriterLargeReasoningFrame(split int, newline string) string {
+	prefix := "event: response.output_item.done" + newline + "data: " +
+		`{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"`
+	beforeColon := `","summary"`
+	return prefix + strings.Repeat("x", split-len(prefix)-len(beforeColon)) + beforeColon +
+		`:[],"status":"completed"}}` + newline + newline
+}
+
+func TestOpenAIFirstOutputBudgetWriterSpoolReplayPreservesJSON(t *testing.T) {
+	for _, replay := range []string{"chunks", "spool"} {
+		t.Run(replay, func(t *testing.T) {
+			const split = 64 * 1024
+			frame := budgetWriterLargeReasoningFrame(split, "\n")
+			require.Equal(t, byte(':'), frame[split])
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			b := newResponsesAttemptBudget(context.Background(), time.Now().Add(10*time.Second))
+			defer b.close()
+			w := newResponsesBudgetWriter(c.Writer, b, true)
+			defer func() { _ = w.stage.Close() }()
+			w.Header().Set("Content-Type", "text/event-stream")
+			if replay == "spool" {
+				stage := newDefaultOpenAIFirstOutputStage()
+				defer func() { _ = stage.Close() }()
+				_, err := stage.WriteString(frame)
+				require.NoError(t, err)
+				require.NotNil(t, stage.tempFile, "exercise the real file-backed replay")
+				require.NoError(t, stage.CommitTo(w))
+			} else {
+				for _, chunk := range []string{frame[:32768], frame[32768:split], frame[split:]} {
+					n, err := w.Write([]byte(chunk))
+					require.NoError(t, err)
+					require.Equal(t, len(chunk), n)
+				}
+			}
+			require.False(t, w.committed)
+			require.Empty(t, rec.Body.String(), "a JSON tail is not a heartbeat")
+			output := "data: " + `{"type":"response.output_text.delta","delta":"summary"}` + "\n\n"
+			completed := "data: " + `{"type":"response.completed","response":{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"summary"}]}]}}` + "\n\n"
+			_, err := w.Write([]byte(output + completed))
+			require.NoError(t, err)
+			require.Equal(t, frame+output+completed, rec.Body.String())
+		})
+	}
+}
+
+func TestOpenAIFirstOutputBudgetWriterFragmentedKeepaliveAndData(t *testing.T) {
+	for _, newline := range []string{"\n", "\r\n"} {
+		t.Run(fmt.Sprintf("newline-%q", newline), func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			b := newResponsesAttemptBudget(context.Background(), time.Now().Add(10*time.Second))
+			defer b.close()
+			w := newResponsesBudgetWriter(c.Writer, b, true)
+			defer func() { _ = w.stage.Close() }()
+			w.Header().Set("Content-Type", "text/event-stream")
+			comment := ": upstream ping" + newline + ": second comment" + newline + newline
+			for _, ch := range []byte(comment) {
+				_, err := w.Write([]byte{ch})
+				require.NoError(t, err)
+			}
+			require.Equal(t, comment, rec.Body.String())
+			require.False(t, w.committed)
+			prefix := "event: response.output_text.delta" + newline + "data: " +
+				`{"type":"response.output_text.delta","delta":"before`
+			_, err := w.Write([]byte(prefix))
+			require.NoError(t, err)
+			// A known keepalive can interrupt a partly buffered JSON frame.
+			heartbeat := ": keepalive\n\n"
+			_, err = writeOpenAIStreamKeepalive(w, []byte(heartbeat))
+			require.NoError(t, err)
+			tail := `:after"}` + newline + newline
+			_, err = w.Write([]byte(tail))
+			require.NoError(t, err)
+			require.Equal(t, comment+heartbeat+prefix+tail, rec.Body.String())
+			require.True(t, w.committed)
+		})
+	}
+}
+
+func TestOpenAIFirstOutputBudgetBridgeLargeReasoningSSE(t *testing.T) {
+	frame := budgetWriterLargeReasoningFrame(64*1024, "\n")
+	output := "data: " + `{"type":"response.output_text.delta","delta":"summary"}` + "\n\n"
+	completed := "data: " + `{"type":"response.completed","response":{"id":"resp-large","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"summary"}]}],"usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n"
+	up := &budgetBridgeUpstream{prefix: frame, suffix: output + completed, wait: time.Millisecond}
+	svc := newOpenAIRejectedFieldTestService(&httpUpstreamRecorder{})
+	svc.httpUpstream = up
+	body := []byte(`{"model":"gpt-5.5","stream":true,"input":"hello"}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	ctx := WithOpenAIResponsesFirstOutputBudget(c.Request.Context(), 10*time.Second)
+	c.Request = c.Request.WithContext(ctx)
+	result, err := svc.Forward(ctx, c, budgetBridgeAccount("native"), body)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, 1, up.requests)
+	var kinds []string
+	for _, block := range strings.Split(rec.Body.String(), "\n\n") {
+		payload, kind := responsesBudgetFrameData([]byte(block))
+		if payload == "" {
+			continue
+		}
+		require.True(t, gjson.Valid(payload), "every reassembled SSE data event must be valid JSON")
+		kinds = append(kinds, kind)
+	}
+	require.Equal(t, []string{"response.output_item.done", "response.output_text.delta", "response.completed"}, kinds)
 }

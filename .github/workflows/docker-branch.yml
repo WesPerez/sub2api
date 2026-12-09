@@ -215,6 +215,21 @@ jobs:
       if: github.event_name == 'workflow_dispatch' && inputs.extended == true
       working-directory: backend
       run: go test ./internal/service -run '^TestEnsureGeminiChatThoughtSignatures' -count=1
+    - name: Select related Responses regression checks
+      id: responses-checks
+      env:
+        BEFORE_SHA: ${{ github.event.before }}
+      run: |
+        set -euo pipefail
+        base="${BEFORE_SHA:-}"
+        if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+          base="$(git rev-parse HEAD^)"
+        fi
+        if git diff --name-only "$base" HEAD -- backend/internal/service backend/internal/handler backend/internal/server/routes backend/internal/repository backend/scripts/test-responses-stream-regression.sh Dockerfile .dockerignore .github/workflows/docker-branch.yml | grep -E '(openai_(responses|first_output|compact|gateway|bootstrap)|openai_(automation|delegation)_bootstrap|proxy_repo|server/routes/gateway|responses-stream-regression|Dockerfile|dockerignore|docker-branch.yml)' >/dev/null; then
+          echo 'enabled=true' >> "$GITHUB_OUTPUT"
+        else
+          echo 'enabled=false' >> "$GITHUB_OUTPUT"
+        fi
     - name: Build the candidate image once
       id: push_sha
       if: steps.existing.outputs.exists != 'true'
@@ -226,6 +241,8 @@ jobs:
         build-args: |
           GOPROXY=https://proxy.golang.org,direct
           GOSUMDB=sum.golang.org
+          COMMIT=${{ github.sha }}
+          RESPONSES_STREAM_REGRESSION=${{ steps.responses-checks.outputs.enabled }}
         push: true
         provenance: mode=max
         sbom: false

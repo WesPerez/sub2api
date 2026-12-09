@@ -288,6 +288,32 @@ func (w *responsesBudgetWriter) Flush() {
 }
 func (w *responsesBudgetWriter) WriteString(s string) (int, error) { return w.Write([]byte(s)) }
 
+// A heartbeat is identified by its producer, never by an arbitrary Write chunk.
+// Spool replay can split a JSON value immediately before its colon.
+func writeOpenAIStreamKeepalive(w io.Writer, p []byte) (int, error) {
+	if keepalive, ok := w.(interface{ WriteKeepalive([]byte) (int, error) }); ok {
+		return keepalive.WriteKeepalive(p)
+	}
+	return w.Write(p)
+}
+
+func (w *responsesBudgetWriter) WriteKeepalive(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.committed {
+		if err := w.budget.err(); err != nil {
+			w.err = err
+			return 0, err
+		}
+		for _, key := range []string{"Content-Type", "Cache-Control", "Connection", "X-Accel-Buffering"} {
+			if value := w.headers.Get(key); value != "" {
+				w.ResponseWriter.Header().Set(key, value)
+			}
+		}
+	}
+	return writeOpenAIStreamKeepalive(w.ResponseWriter, p)
+}
+
 func (w *responsesBudgetWriter) commit() error {
 	if err := w.budget.admit(); err != nil {
 		return err
@@ -313,14 +339,6 @@ func (w *responsesBudgetWriter) Write(p []byte) (int, error) {
 	if err := w.budget.err(); err != nil {
 		w.err = err
 		return 0, err
-	}
-	if bytes.HasPrefix(p, []byte(":")) && bytes.HasSuffix(p, []byte("\n\n")) && !bytes.Contains(p, []byte("\ndata:")) {
-		for _, key := range []string{"Content-Type", "Cache-Control", "Connection", "X-Accel-Buffering"} {
-			if value := w.headers.Get(key); value != "" {
-				w.ResponseWriter.Header().Set(key, value)
-			}
-		}
-		return w.ResponseWriter.Write(p)
 	}
 	if int64(len(w.pending)+len(p))+w.stage.Buffered() > w.stage.limit {
 		w.err = errOpenAIFirstOutputStageLimit
@@ -372,6 +390,21 @@ func (w *responsesBudgetWriter) Write(p []byte) (int, error) {
 			return len(p), nil
 		}
 		frame := w.pending[:end+delim]
+		// Upstream comment frames may themselves arrive in arbitrary chunks.
+		// Only classify them after framing, never in the raw Write path.
+		if responsesBudgetCommentFrame(frame) {
+			for _, key := range []string{"Content-Type", "Cache-Control", "Connection", "X-Accel-Buffering"} {
+				if value := w.headers.Get(key); value != "" {
+					w.ResponseWriter.Header().Set(key, value)
+				}
+			}
+			if _, err := writeOpenAIStreamKeepalive(w.ResponseWriter, frame); err != nil {
+				w.err = err
+				return 0, err
+			}
+			w.pending = w.pending[end+delim:]
+			continue
+		}
 		_, frameKind := responsesBudgetFrameData(frame)
 		if w.bareError && frameKind != "response.failed" && frameKind != "response.completed" && frameKind != "response.done" {
 			w.pending = w.pending[end+delim:]
@@ -465,6 +498,21 @@ func responsesBudgetFrameData(frame []byte) (string, string) {
 		kind = eventType
 	}
 	return payload, kind
+}
+
+func responsesBudgetCommentFrame(frame []byte) bool {
+	comment := false
+	for _, line := range bytes.Split(frame, []byte("\n")) {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if len(line) == 0 {
+			continue
+		}
+		if line[0] != ':' {
+			return false
+		}
+		comment = true
+	}
+	return comment
 }
 
 func responsesBudgetFrameIsTerminal(frame []byte) bool {
