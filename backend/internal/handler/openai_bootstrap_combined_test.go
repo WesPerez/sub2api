@@ -10,8 +10,7 @@ import (
 	"time"
 )
 
-// Frozen pre-optimization algorithm: the differential oracle must not delegate
-// to the new shared transformation.
+// Sequential v0.2.28 semantics, kept independent of the combined transformation.
 func legacyCodexBootstrapOracle(body []byte, isCandidate func(map[string]any) bool, allowHistoricalContext bool) ([]byte, bool) {
 	if !hasUniqueJSONMembers(body) {
 		return body, false
@@ -36,7 +35,7 @@ func legacyCodexBootstrapOracle(body []byte, isCandidate func(map[string]any) bo
 	// Responses built-ins follow the *_call / *_call_output naming convention,
 	// so classify by the wire type shape instead of maintaining an incomplete
 	// allowlist. Delegation may coexist with historical anchors only when their
-	// IDs make them unambiguous; automation retains the bootstrap-only boundary.
+	// IDs make them unambiguous; both automation and delegation allow history.
 	for _, raw := range input {
 		item, ok := raw.(map[string]any)
 		if !ok {
@@ -51,8 +50,23 @@ func legacyCodexBootstrapOracle(body []byte, isCandidate func(map[string]any) bo
 			}
 			continue
 		}
+		if allowHistoricalContext && isCodexCoexistingStandaloneOutput(item) {
+			continue
+		}
 		if typ == "item_reference" {
 			if allowHistoricalContext && strings.TrimSpace(stringField(item, "id")) != "" {
+				continue
+			}
+			return body, false
+		}
+		if isResponsesServerSideCallType(typ) {
+			if allowHistoricalContext {
+				continue
+			}
+			return body, false
+		}
+		if typ == "tool_search_call" {
+			if allowHistoricalContext && (strings.TrimSpace(stringField(item, "call_id")) != "" || strings.TrimSpace(stringField(item, "id")) != "") {
 				continue
 			}
 			return body, false
@@ -96,7 +110,7 @@ func legacyCodexBootstrapOracle(body []byte, isCandidate func(map[string]any) bo
 }
 
 func legacyCodexBootstraps(body []byte) ([]byte, bool, bool) {
-	first, a := legacyCodexBootstrapOracle(body, isCodexAutomationCandidate, false)
+	first, a := legacyCodexBootstrapOracle(body, isCodexAutomationCandidate, true)
 	last, d := legacyCodexBootstrapOracle(first, isCodexDelegationCandidate, true)
 	return last, a, d
 }

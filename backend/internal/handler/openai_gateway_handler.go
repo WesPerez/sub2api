@@ -2347,7 +2347,7 @@ func normalizeCodexBootstraps(body []byte) ([]byte, bool, bool) {
 		return body, false, false
 	}
 	// Preserve the original automation-then-delegation order on the same map.
-	automationChanged := automation && normalizeCodexCallOutputItems(request, isCodexAutomationCandidate, false)
+	automationChanged := automation && normalizeCodexCallOutputItems(request, isCodexAutomationCandidate, true)
 	delegationChanged := delegation && normalizeCodexCallOutputItems(request, isCodexDelegationCandidate, true)
 	if !automationChanged && !delegationChanged {
 		return body, false, false
