@@ -1,3 +1,5 @@
+> 历史迁移记录：下面的待办与验收门槛已过期，不适用于当前升级。当前规则见 `../BRANCH_DEPLOYMENT.md` 与 `customizations.md`。
+
 # 0.2.24 source transition — 2026-11-22
 
 This source candidate starts at upstream

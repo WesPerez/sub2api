@@ -1,6 +1,6 @@
 # Sub2API 分支与原生交付
 
-`main` 只快进镜像上游；`debug` / `mine` 保留审查后的个性化。合并时择优实现，追加相关定制，不强制四条提交或重写已有历史。
+`main` 只快进镜像上游；`debug` / `mine` 保留审查后的个性化。在目标上游之上择优整合当前有效差异，按模块汇总提交；相关修正和测试归入同一模块，数量由实际职责决定。历史与模块见 `docs/customizations.md`。
 
 ## 日常 CI
 
@@ -16,19 +16,19 @@
 
 1. 保存这次 debug CI 已执行的 HTTP 和制品验证事实，包含完整源码 SHA、digest、来源 request/run ID、实际通过项和未验证项。计算该文件 SHA256；旧矩阵不是普通发布前置，不把未运行项写成通过。
 2. 对齐已审查的 `mine` 与 `debug`，用 `gci dispatch promote-debug-image.yml --ref mine --repo WesPerez/sub2api` 传入 `expected_revision`、`source_digest`、`source_run_id`、`verification_evidence_sha256`。promotion 只复制同一 digest，不重编译，不手工 retag。
-3. 在 `WesPerez/native-deployment-checks` 更新 `sub2/images.json`：baseline 使用当前运行版本及 digest，candidate 使用同一个已验证版本及 digest。集中 push `main`，以 `gci build sub2-native.yml --ref main --repo WesPerez/native-deployment-checks` 等待同次请求。它只从已有镜像提取二进制，执行短 loopback、重启和共存检查，生成 `sub2-native-linux-amd64`，不重新编译应用。
+3. 在 `WesPerez/native-deployment-checks` 更新 `sub2/images.json`：baseline 使用当前运行版本及 digest，candidate 使用同一个已验证版本及 digest。集中 push `main`，以 `gci build sub2-native.yml --ref main --repo WesPerez/native-deployment-checks` 等待同次请求。它只从已有镜像提取二进制，默认短 HTTP 与鉴权检查；生命周期相关时显式启用 `extended` 重启/共存专项，生成 `sub2-native-linux-amd64`，不重新编译应用。
 4. 重新核对本地验证文件的 SHA256 与 promotion 回执一致，使用以下相同参数先 `check`、再在已授权发布范围内 `apply`：
 
 ```bash
 /usr/local/sbin/sub2api-native-update check \
   --revision '<Sub2完整SHA>' --digest sha256:'<镜像digest>' \
-  --promotion-run '<promotion请求或run-ID>' --verification-sha256 '<验证文件SHA256>' \
-  --run-id '<原生包请求或run-ID>' --packaging-sha '<native-deployment-checks完整SHA>'
+  --promotion-run '<request-UUID 或纯数字来源run-ID>' --verification-sha256 '<验证文件SHA256>' \
+  --run-id '<request-UUID 或纯数字原生包run-ID>' --packaging-sha '<native-deployment-checks完整SHA>'
 ```
 
-原生更新器验证 promotion、托管制品、打包仓 SHA、当前 baseline、更新器字节一致性及升级祖先关系，再持既有发布/数据锁、备份并切换，最终核验 HTTP 和实际运行版本。它接收验证材料摘要，调用者须核对真实材料；不把摘要字符串等同于已验证旧矩阵。生产 PostgreSQL、Redis 不因应用更新重建。
+原生更新器验证 promotion、托管制品、打包仓 SHA、当前 baseline、更新器字节一致性及源码连续性（正常祖先关系，或经独立 tree 校验的历史整理 checkpoint），再持既有发布/数据锁、备份并切换，最终核验 HTTP 和实际运行版本。它接收验证材料摘要，调用者须核对真实材料；不把摘要字符串等同于已验证旧矩阵。生产 PostgreSQL、Redis 不因应用更新重建。
 
-CI 控制器保全回执可用 `request-'<UUID>'` 表示没有原仓 run 的执行，实际 builder run ID 另记；保留真实来源，不把手动事件改称 push。源码和生产版本分别记录。
+CI 控制器请求使用完整 `request-UUID`；真实来源 run 使用纯数字，不能传裸 UUID 或冒用 builder run。源码和生产版本分别记录。纯历史/文档整理用 `[skip ci]`，保留同 tree checkpoint 与已发布源码引用；不重新编译或修改旧镜像身份。后续升级在构建前完成模块整理。
 
 ## 运行隔离
 
