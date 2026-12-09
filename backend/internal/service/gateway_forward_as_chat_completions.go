@@ -508,7 +508,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			if stream.clientDisconnected {
 				return
 			}
-			if _, err := fmt.Fprint(c.Writer, ": ping\n\n"); err != nil {
+			if _, err := writeOpenAIStreamKeepalive(c.Writer, []byte(": ping\n\n")); err != nil {
 				stream.markClientDisconnected()
 				return
 			}

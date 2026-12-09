@@ -246,8 +246,8 @@ func (s *OpenAIGatewayService) openAIFirstOutputTimeout(reasoningEffort string) 
 	return time.Duration(seconds) * time.Second
 }
 
-// newOpenAIFirstOutputTimeoutError records the timeout as an upstream attempt
-// and returns the failover error. proxyID/proxyName are supplied by the caller
+// newOpenAIFirstOutputTimeoutError records the timeout and applies the native
+// stream-timeout policy. proxyID/proxyName are supplied by the caller
 // because the same deadline is enforced over HTTP and WebSocket transports,
 // whose direct-route semantics differ (see opsUpstreamWSProxyAttribution).
 func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutError(
@@ -289,11 +289,14 @@ func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutError(
 }
 
 type openAIFirstOutputHeaderGuard struct {
-	cancel  context.CancelFunc
-	release context.CancelFunc
-	timer   *time.Timer
-	fired   chan struct{}
-	once    sync.Once
+	cancel     context.CancelFunc
+	release    context.CancelFunc
+	timer      *time.Timer
+	mu         sync.Mutex
+	stopped    bool
+	timedOut   bool
+	once       sync.Once
+	stopClient func() bool
 }
 
 func newOpenAIFirstOutputHeaderGuard(
@@ -301,30 +304,36 @@ func newOpenAIFirstOutputHeaderGuard(
 	release context.CancelFunc,
 	deadline time.Time,
 ) (context.Context, *openAIFirstOutputHeaderGuard) {
-	guardedCtx, cancel := context.WithCancel(ctx)
-	guard := &openAIFirstOutputHeaderGuard{cancel: cancel, release: release, fired: make(chan struct{})}
+	guardedCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	guard := &openAIFirstOutputHeaderGuard{cancel: cancel, release: release}
+	guard.stopClient = context.AfterFunc(ctx, cancel)
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
 		remaining = time.Nanosecond
 	}
 	guard.timer = time.AfterFunc(remaining, func() {
-		close(guard.fired)
-		cancel()
+		guard.mu.Lock()
+		defer guard.mu.Unlock()
+		if !guard.stopped {
+			guard.timedOut = true
+			cancel()
+		}
 	})
 	return guardedCtx, guard
 }
 
 func (g *openAIFirstOutputHeaderGuard) stopHeaderWait() bool {
-	if g.timer.Stop() {
-		return false
-	}
-	<-g.fired
-	return true
+	g.stopClient()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stopped = true
+	g.timer.Stop()
+	return g.timedOut
 }
 
 func (g *openAIFirstOutputHeaderGuard) close() {
 	g.once.Do(func() {
-		g.timer.Stop()
+		g.stopHeaderWait()
 		g.cancel()
 		g.release()
 	})

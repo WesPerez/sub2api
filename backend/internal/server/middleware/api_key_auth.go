@@ -103,6 +103,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		// ── 2. 验证 Key 存在 ─────────────────────────────────────────
 
 		apiKey, err := apiKeyService.GetByKey(c.Request.Context(), apiKeyString)
+		MarkGatewayStage(c, "auth_key_ready")
 		if err != nil {
 			if errors.Is(err, service.ErrAPIKeyNotFound) {
 				recordInvalidAuthFailure(c, apiKeyService)
@@ -192,8 +193,9 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			c.Set(string(ContextKeyUserRole), apiKey.User.Role)
 			setGroupContext(c, apiKey.Group)
 			if !billingInfoRequest {
-				_ = apiKeyService.TouchLastUsed(c.Request.Context(), apiKey.ID)
+				apiKeyService.TouchLastUsedAsync(c.Request.Context(), apiKey.ID)
 			}
+			MarkGatewayStage(c, "auth_done")
 			c.Next()
 			return
 		}
@@ -290,9 +292,10 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		c.Set(string(ContextKeyUserRole), apiKey.User.Role)
 		setGroupContext(c, apiKey.Group)
 		if !billingInfoRequest {
-			_ = apiKeyService.TouchLastUsed(c.Request.Context(), apiKey.ID)
+			apiKeyService.TouchLastUsedAsync(c.Request.Context(), apiKey.ID)
 		}
 
+		MarkGatewayStage(c, "auth_done")
 		c.Next()
 	}
 }

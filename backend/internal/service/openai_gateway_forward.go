@@ -14,17 +14,18 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/resinrecovery"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
-	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
-		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
-	}
 	filteredBody, filterErr := filterOpenAIResponsesNoneReasoningEffortForAccount(account, body)
 	if filterErr != nil {
 		return nil, filterErr
@@ -42,7 +43,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// 固定渠道映射后的请求级 canonical body；账号 normalize/strip 不得改写跨 failover hint。
 	canonicalImageIntentBody := body
 
-	restrictionResult := s.detectCodexClientRestriction(c, account, body)
+	restrictionResult := s.detectCodexClientRestrictionWithContext(ctx, c, account, body)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	apiKeyID := getAPIKeyIDFromContext(c)
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
 	// 仅允许 WS 入站请求走 WS 上游，避免出现 HTTP -> WS 协议混用。
@@ -170,21 +174,37 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	originalModel := reqModel
 
 	if account.Platform == PlatformGrok {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return s.forwardGrokResponses(ctx, c, account, body, originalModel, reqStream, startTime)
+	}
+
+	// Resolve once before protocol-specific replay cleanup. Model rules and the
+	// upstream catalog can select Chat even when the account-level probe cannot.
+	routingModel := upstreamRoutingModel(account, body, "")
+	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
+		return nil, writeOpenCodeUnsupportedModelError(c, false, routingModel)
+	}
+	upstreamProtocol := s.resolveUpstreamProtocolFor(ctx, account, APIProtocolResponses, routingModel)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if upstreamProtocol == APIProtocolChatCompletions {
+		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	}
 
 	if account.IsOpenAIApiKey() {
 		apiKeyBodyChanged := false
-		if !responsesLite && requestView.HasParallelToolCalls {
-			if normalized, changed, normalizeErr := normalizeOpenAIParallelToolCallsWithoutTools(body, responsesLite); normalizeErr != nil {
-				return nil, normalizeErr
-			} else if changed {
-				body = normalized
-				originalBody = normalized
-				apiKeyBodyChanged = true
-			}
+		if normalized, changed, normalizeErr := normalizeOpenAIParallelToolCallsWithoutTools(body, responsesLite); normalizeErr != nil {
+			return nil, normalizeErr
+		} else if changed {
+			body = normalized
+			originalBody = normalized
 		}
-		if compactPath || requestView.StoreIsFalse {
+		// Chat conversion needs the plaintext reasoning for reasoning_content.
+		// Compact and native Responses retain their existing replay filter.
+		if compactPath || (upstreamProtocol != APIProtocolChatCompletions && requestView.StoreIsFalse) {
 			if normalized, changed, normalizeErr := normalizeOpenAIAPIKeyStoreFalseReasoningReplay(body, compactPath); normalizeErr != nil {
 				return nil, normalizeErr
 			} else if changed {
@@ -200,19 +220,19 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
-	// 上游协议统一由 resolveUpstreamProtocol 判定（按模型分流时带上游模型目录）。OpenAI API Key 账号只会落到
-	// Responses / Chat Completions，上面的归一化对两条路径都生效。
-	routingModel := upstreamRoutingModel(account, body, "")
-	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
-		return nil, writeOpenCodeUnsupportedModelError(c, false, routingModel)
-	}
-	switch s.resolveUpstreamProtocolFor(ctx, account, APIProtocolResponses, routingModel) {
+	switch upstreamProtocol {
 	case APIProtocolAnthropic:
 		// Responses 客户端 × Anthropic 上游：转成 Anthropic 请求走原生端点。不能落到
 		// raw-CC 分支——其 URL 构造会把 anthropic base 当 CC base 用。
 		// 账号映射未命中时以去除首尾空白的请求模型兜底，计费名与上游模型名一致。
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, reqModel)
 	case APIProtocolChatCompletions:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body, startTime)
 	}
 	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
@@ -315,7 +335,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	clientPromptCacheKey := promptCacheKey
 	var reqBody map[string]any
 	// Each patched body supersedes the previous one, so this attempt holds only
-	// the live output's budget, returned when Forward ends rather than retained
+	// the live output's body budget, returned when Forward ends rather than retained
 	// across failover attempts until the handler returns.
 	releasePatchedBodyMemory := func() {}
 	defer func() { releasePatchedBodyMemory() }()
@@ -738,6 +758,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	} else if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, upstreamModel) {
 		markPatchSet("service_tier", OpenAIFastTierPriority)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if account.UsesOpenAICodexProtocol() {
 		decoded, decodeErr := ensureReqBody()
@@ -828,13 +851,18 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageSizeTier = imageCfg.SizeTier
 		imageInputSize = imageCfg.InputSize
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Get access token
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
 		return nil, err
 	}
 	SetOpsUpstreamModel(c, upstreamModel)
-
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// 命中 WS 时仅走 WebSocket Mode；不再自动回退 HTTP。
 	if wsDecision.Transport == OpenAIUpstreamTransportResponsesWebsocketV2 {
 		// WS 分支需要结构化 payload 与重连恢复，命中后再触发 full-map decode。
@@ -1091,12 +1119,22 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	connectionResetRetryUsed := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	for {
+		// Preserve in-flight usage draining, but do not start another HTTP
+		// compatibility attempt after the original client has disconnected.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if firstOutputTimeout > 0 && !time.Now().Before(startTime.Add(firstOutputTimeout)) {
+			return nil, s.newOpenAIFirstOutputTimeoutError(ctx, c, account,
+				opsUpstreamProxyID(account), opsUpstreamProxyName(account), startTime,
+				originalModel, reasoningEffortValue, firstOutputTimeout, "before_attempt", nil)
+		}
 		// Build upstream request
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 		var headerGuard *openAIFirstOutputHeaderGuard
 		if firstOutputTimeout > 0 {
 			upstreamCtx, headerGuard = newOpenAIFirstOutputHeaderGuard(
-				upstreamCtx, releaseUpstreamCtx, startTime.Add(firstOutputTimeout),
+				ctx, releaseUpstreamCtx, startTime.Add(firstOutputTimeout),
 			)
 		}
 		syncOpenAIResponsesInstructionsEchoRaw(c, requestView.HasInstructions, requestView.InstructionsRaw)
@@ -1125,7 +1163,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
-		if headerGuard != nil && headerGuard.stopHeaderWait() {
+		// Error bodies can stall after headers too. Keep the same deadline until
+		// the error body is consumed; successful streams take over the timer.
+		if headerGuard != nil && (err != nil || resp.StatusCode < 400) && headerGuard.stopHeaderWait() {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
@@ -1142,6 +1182,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			if headerGuard != nil {
 				headerGuard.close()
+			}
+			if headerGuard != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 			// #8933: a reset/EOF on the established upstream connection failed this
 			// request before the first client byte. The same account is still healthy
@@ -1160,13 +1203,24 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 		}
 		if headerGuard != nil {
-			resp.Body = &openAIRequestContextReadCloser{ReadCloser: resp.Body, cleanup: headerGuard.close}
+			resp.Body = resinrecovery.PreserveBodyObservation(
+				&openAIRequestContextReadCloser{ReadCloser: resp.Body, cleanup: headerGuard.close}, resp.Body,
+			)
 		}
 
 		// Handle error response
 		if resp.StatusCode >= 400 {
 			respBody := s.readUpstreamErrorBody(resp)
+			if headerGuard != nil && headerGuard.stopHeaderWait() {
+				_ = resp.Body.Close()
+				return nil, s.newOpenAIFirstOutputTimeoutError(ctx, c, account,
+					opsUpstreamProxyID(account), opsUpstreamProxyName(account), startTime,
+					originalModel, reasoningEffortValue, firstOutputTimeout, "error_body", resp.Header)
+			}
 			_ = resp.Body.Close()
+			if headerGuard != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
 			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
@@ -1290,6 +1344,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 		// Handle normal response
 		var usage *OpenAIUsage
+		var forwardErr error
 		var firstTokenMs *int
 		responseID := ""
 		imageCount := 0
@@ -1349,7 +1404,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					}
 					return s.handleErrorResponse(ctx, compactResp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 				}
-				return nil, err
+				var failover *UpstreamFailoverError
+				if streamResult == nil || errors.As(err, &failover) {
+					return nil, err
+				}
+				forwardErr = err
 			}
 			usage = streamResult.usage
 			firstTokenMs = streamResult.firstTokenMs
@@ -1429,7 +1488,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			forwardResult.SearchCount = searchCount
 		}
 		stampOpenAIResponsesUpstreamEndpoint(c, forwardResult)
-		return forwardResult, nil
+		return forwardResult, forwardErr
 	}
 }
 

@@ -3,6 +3,7 @@ package service
 import (
 	"bufio"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -11,6 +12,13 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+func writeOpenAIStreamKeepalive(w io.Writer, p []byte) (int, error) {
+	if keepalive, ok := w.(interface{ WriteKeepalive([]byte) (int, error) }); ok {
+		return keepalive.WriteKeepalive(p)
+	}
+	return w.Write(p)
+}
 
 // openAICompactSSEKeepaliveKey 存放 body-signal compact 请求的下游 SSE 心跳器。
 const openAICompactSSEKeepaliveKey = "openai_compact_sse_keepalive"
@@ -144,7 +152,7 @@ func (k *openAICompactSSEKeepalive) beat() bool {
 		k.writer.WriteHeader(http.StatusOK)
 		k.started = true
 	}
-	n, err := k.writer.Write([]byte(": keepalive\n\n"))
+	n, err := writeOpenAIStreamKeepalive(k.writer, []byte(": keepalive\n\n"))
 	k.accounting.add(n)
 	if err != nil {
 		k.stopped = true
@@ -275,6 +283,14 @@ func (w *openAICompactKeepaliveWriter) Write(data []byte) (int, error) {
 		return 0, nil
 	}
 	return w.ResponseWriter.Write(data)
+}
+
+func (w *openAICompactKeepaliveWriter) WriteKeepalive(data []byte) (int, error) {
+	w.suspend()
+	if w.ResponseWriter == nil {
+		return 0, nil
+	}
+	return writeOpenAIStreamKeepalive(w.ResponseWriter, data)
 }
 
 func (w *openAICompactKeepaliveWriter) WriteString(s string) (int, error) {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/resinrecovery"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
@@ -217,6 +218,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		keepaliveCh = keepaliveTicker.C
 	}
 
+	var preOutputClientDone <-chan struct{}
+	if firstOutputTimeout > 0 {
+		preOutputClientDone = ctx.Done()
+	}
 	var firstOutputTimer *time.Timer
 	var firstOutputCh <-chan time.Time
 	if firstOutputTimeout > 0 {
@@ -229,6 +234,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		defer firstOutputTimer.Stop()
 	}
 	stopFirstOutputTimer := func() {
+		preOutputClientDone = nil
 		if firstOutputTimer == nil {
 			return
 		}
@@ -274,6 +280,12 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	eventStartsClientOutput := false
 	eventStartsTTFTOutput := false
 	eventShouldFlush := false
+	recoveryOutcome := resinrecovery.Outcome("")
+	defer func() {
+		if !clientDisconnected && ctx.Err() == nil {
+			resinrecovery.Report(ctx, resp.Body, recoveryOutcome)
+		}
+	}()
 	handlePendingWriteError := func(err error) {
 		if firstOutputStage != nil && !firstOutputStage.closed {
 			message := "OpenAI first-output staging failed"
@@ -334,7 +346,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			clientDisconnected = true
 			return
 		}
-		if _, err := writePendingString("event: error\ndata: " + payload + "\n\n"); err != nil {
+		// A local read/idle failure must finish the Responses protocol, not
+		// leave strict clients waiting for a terminal after a bare error event.
+		if _, err := writePendingString(buildOpenAIResponseFailedSSE(responseID, originalModel, 0, []byte(payload), message)); err != nil {
 			clientDisconnected = true
 			return
 		}
@@ -408,6 +422,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if sawTerminalEvent && !sawFailedEvent {
 			s.clearOpenAIProxyStreamDisconnect(account)
 		}
+		if !sawTerminalEvent && recoveryOutcome == "" {
+			recoveryOutcome = resinrecovery.EmptyStream
+		}
 		if !sawTerminalEvent && !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush {
 			return resultWithUsage(), s.newOpenAIStreamFailoverError(
 				c,
@@ -420,7 +437,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		}
 		flushPending("Client disconnected during final flush, returning collected usage")
 		if !sawTerminalEvent {
-			if openAIStreamClientOutputStarted(c, clientOutputStarted) && !clientDisconnected {
+			if openAIStreamClientOutputStarted(c, clientOutputStarted) && !clientDisconnected && !resinrecovery.IsManaged(resp.Body) {
 				s.recordOpenAIProxyStreamDisconnect(account, errors.New("stream ended before terminal event"), upstreamRequestID)
 			}
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
@@ -486,6 +503,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			sendErrorEvent("response_too_large", "Upstream response exceeded the size limit")
 			return resultWithUsage(), scanErr, true
 		}
+		if recoveryOutcome == "" {
+			recoveryOutcome = resinrecovery.InvalidStream
+		}
 		if !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush {
 			msg := "OpenAI stream disconnected before completion"
 			if errText := strings.TrimSpace(scanErr.Error()); errText != "" {
@@ -502,7 +522,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if clientDisconnected {
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete after disconnect: %w", scanErr), true
 		}
-		s.recordOpenAIProxyStreamDisconnect(account, scanErr, upstreamRequestID)
+		if !resinrecovery.IsManaged(resp.Body) {
+			s.recordOpenAIProxyStreamDisconnect(account, scanErr, upstreamRequestID)
+		}
 		code, message := classifyOpenAIUpstreamStreamReadError(scanErr)
 		sendErrorEvent(code, message)
 		return resultWithUsage(), fmt.Errorf("stream read error: %w", scanErr), true
@@ -519,7 +541,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if clientDisconnected {
 			return
 		}
-		n, err := w.Write([]byte(value))
+		n, err := writeOpenAIStreamKeepalive(w, []byte(value))
 		recordOpenAIStreamKeepaliveBytes(c, n)
 		if err != nil {
 			clientDisconnected = true
@@ -569,6 +591,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			observer.ObserveOpenAI(dataBytes, eventType)
 			// 初始上游 data 的 type 只解析一次：原始值保持终止事件的精确匹配，规范化值供后续分支复用。
 			if openAIStreamEventIsTerminalWithType(data, eventType) {
+				recoveryOutcome = resinrecovery.Reachable
 				sawTerminalEvent = true
 				terminalEventType = eventType
 				if strings.TrimSpace(data) == "[DONE]" {
@@ -588,6 +611,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			cyberHit := false
 			if eventType == "response.failed" || eventType == "error" {
+				recoveryOutcome = resinrecovery.Reachable
 				if codexFailureTerminal && eventType == "error" {
 					sawBareError = true
 					bareErrorPayload = append(bareErrorPayload[:0], dataBytes...)
@@ -973,7 +997,14 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			_ = sendEvent(scanEvent{err: err})
 		}
 	}(scanBuf)
-	defer close(done)
+	readerStopped := false
+	stopReader := func() {
+		if !readerStopped {
+			readerStopped = true
+			close(done)
+		}
+	}
+	defer stopReader()
 
 	for {
 		select {
@@ -1004,6 +1035,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			// Codex bare error 序列（error 后可能跟 response.failed 或翻盘的 completed）
 			// 必须继续读取，不适用提前结束。
 			if sawTerminalEvent && !eventInProgress && (!codexFailureTerminal || !sawBareError) {
+				stopReader()
 				_ = resp.Body.Close()
 				return finalizeStream()
 			}
@@ -1019,6 +1051,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				continue
 			}
 			if codexFailureTerminal && sawBareError && !sawResponseFailed {
+				stopReader()
 				_ = resp.Body.Close()
 				return finalizeStream()
 			}
@@ -1026,7 +1059,6 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete after timeout")
 			}
 			logger.LegacyPrintf("service.openai_gateway", "Stream data interval timeout: account=%d model=%s interval=%s", account.ID, originalModel, streamInterval)
-			// 处理流超时，可能标记账户为临时不可调度或错误状态
 			if s.rateLimitService != nil {
 				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
 			}
@@ -1037,10 +1069,6 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					c, account, false, upstreamRequestID, nil,
 					"OpenAI upstream stream idle timeout before model output", mappedModel, resp.Header,
 				)
-				// Only keepalive comments can have reached the client. Joining the
-				// first-output failover budget also bounds the replay to one account
-				// switch, so one stalled request cannot walk the whole pool and apply
-				// HandleStreamTimeout to every account it touches.
 				failoverErr.SafeToFailoverAfterWrite = true
 				return resultWithUsage(), failoverErr
 			}
@@ -1057,19 +1085,31 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			sendErrorEvent("stream_timeout", "Upstream response stream timed out")
 			return resultWithUsage(), fmt.Errorf("stream data interval timeout")
 
+		case <-preOutputClientDone:
+			stopReader()
+			_ = resp.Body.Close()
+			return resultWithUsage(), ctx.Err()
+
 		case <-firstOutputCh:
 			if firstOutputProgressObserved {
 				stopFirstOutputTimer()
 				continue
 			}
 			if codexFailureTerminal && sawBareError && !sawResponseFailed && len(events) == 0 {
+				stopReader()
 				_ = resp.Body.Close()
 				return finalizeStream()
 			}
+			// Release both a blocked send and the guarded token acknowledgement
+			// before closing the transport. Do not wait for scanner teardown on
+			// the failover path; it owns and returns its own pooled scan buffer.
+			observedAt := time.Now()
+			stopReader()
 			_ = resp.Body.Close()
-			for ev := range events {
-				markEventProcessed(ev)
-			}
+			logger.FromContext(ctx).Info("openai.first_output_timeout_cleanup",
+				zap.Int64("account_id", account.ID), zap.String("model", originalModel),
+				zap.Int64("observed_elapsed_ms", observedAt.Sub(startTime).Milliseconds()),
+				zap.Int64("cleanup_ms", time.Since(observedAt).Milliseconds()))
 			return resultWithUsage(), s.newOpenAIFirstOutputTimeoutError(
 				ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
 				startTime, originalModel, reasoningEffort,
@@ -1089,7 +1129,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if stageFirstOutput {
 				// Bypass attempt-local buffered frames. The stable SSE headers may be
 				// committed here, but account headers remain private until semantic output.
-				n, err := w.Write([]byte(":\n\n"))
+				n, err := writeOpenAIStreamKeepalive(w, []byte(":\n\n"))
 				recordOpenAIStreamKeepaliveBytes(c, n)
 				if err != nil {
 					clientDisconnected = true
@@ -1705,7 +1745,7 @@ func (s *OpenAIGatewayService) bindHTTPResponseAccount(ctx context.Context, c *g
 	}
 	// The client may close the stream immediately after receiving its terminal
 	// event, canceling the request context before these durable affinity writes
-	// run. Preserve request values, but give all Redis writes one bounded budget
+	// run. Preserve request values, but give all Redis writes one bounded deadline
 	// independent of the downstream connection lifecycle.
 	bindBaseCtx := context.Background()
 	if ctx != nil {
@@ -1848,6 +1888,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	if err != nil {
 		return nil, err
 	}
+	reportOpenAIResinBuffered(ctx, resp, body)
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -2119,6 +2160,9 @@ func buildOpenAIResponseFailedSSE(responseID, model string, createdAt int64, sou
 	if code == "" {
 		code = strings.TrimSpace(gjson.GetBytes(source, "response.error.code").String())
 	}
+	if code == "" && gjson.GetBytes(source, "type").String() == "error" {
+		code = strings.TrimSpace(gjson.GetBytes(source, "code").String())
+	}
 	if code == "" {
 		code = "upstream_error"
 	}
@@ -2158,6 +2202,9 @@ func buildOpenAIResponseFailedSSE(responseID, model string, createdAt int64, sou
 		payload = []byte(`{"type":"response.failed","sequence_number":` + strconv.FormatInt(sequenceNumber, 10) +
 			`,"response":{"object":"response","created_at":` + strconv.FormatInt(createdAt, 10) +
 			`,"status":"failed","output":[],"error":{"code":"upstream_error","message":"Upstream response failed"}}}`)
+	}
+	if sanitized, changed := sanitizeOpenAICapacityShedErrorCodeForClient(payload); changed {
+		payload = sanitized
 	}
 	return "event: response.failed\ndata: " + string(payload) + "\n\n"
 }
