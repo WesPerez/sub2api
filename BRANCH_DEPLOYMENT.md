@@ -6,7 +6,7 @@
 
 源码 push `debug` 后，用 `gci build docker-branch.yml --ref debug --repo WesPerez/sub2api` 找到同次自动请求并等待原 ID。仅明确没有自动请求且任务需要制品时，用一次 `gci dispatch docker-branch.yml --ref debug --repo WesPerez/sub2api`。
 
-`docker-branch.yml` 只构建一次 exact-SHA debug 镜像，随后对同一 digest 做隔离 HTTP `/health`、`/setup/status` 和首页验证；`extended` 专项只按需开启。不默认执行全量测试、浏览器矩阵、旧版重建或长观察。目标约五分钟，超时目标不作为硬杀条件。
+`docker-branch.yml` 只构建一次 exact-SHA debug 镜像，随后对同一 digest 做隔离 HTTP `/health`、`/setup/status` 和首页验证；`extended` 专项只按需开启。不默认执行全量测试、浏览器矩阵、旧版重建或长观察。按变更风险选择必要检查，复用缓存和同一制品，避免重复构建与无关矩阵；不设统一分钟目标。
 
 `debug-image-metadata` 绑定源码 SHA、来源请求和镜像 digest。可变 debug 标签只供发现，交付使用完整 SHA 与 digest。正式 `mine` 不重新构建。纯文档提交用 `[skip ci]`，避免单独镜像周期；下一次源码更新正常构建自己的 SHA。
 
