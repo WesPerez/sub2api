@@ -308,7 +308,12 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Acc
 }
 
 func isOpenAICompatibleModelNotFound400(respBody []byte) bool {
-	return isOpenAICompatibleModelNotFoundBody(respBody)
+	return IsOpenAICompatibleModelUnavailable(http.StatusBadRequest, respBody)
+}
+
+func IsOpenAICompatibleModelUnavailable(status int, body []byte) bool {
+	return isResponsesProbeModelUnavailable(status, body) ||
+		(status == http.StatusBadRequest || status == http.StatusNotFound) && isOpenAICompatibleModelNotFoundBody(body)
 }
 
 func isOpenAICompatibleModelNotFoundBody(respBody []byte) bool {

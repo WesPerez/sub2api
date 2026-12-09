@@ -2224,6 +2224,22 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	previousResponseCanMove bool,
 	useUpstreamTokenCost bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	preferred := s.preferUntriedOpenAIEndpoints(ctx, groupID, platform, previousResponseID, previousResponseCanMove, excludedIDs)
+	if len(preferred) > len(excludedIDs) {
+		selection, decision, err := s.selectAccountWithSchedulerEndpointPass(ctx, groupID, previousResponseID, sessionHash, requestedModel, preferred, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+		if err == nil || ctx.Err() != nil || (!errors.Is(err, ErrNoAvailableAccounts) && !errors.Is(err, ErrNoAvailableCompactAccounts)) {
+			return selection, decision, err
+		}
+	}
+	return s.selectAccountWithSchedulerEndpointPass(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+}
+
+func (s *OpenAIGatewayService) selectAccountWithSchedulerEndpointPass(
+	ctx context.Context, groupID *int64, previousResponseID, sessionHash, requestedModel string,
+	excludedIDs map[int64]struct{}, requiredTransport OpenAIUpstreamTransport,
+	requiredCapability OpenAIEndpointCapability, requiredImageCapability OpenAIImagesCapability,
+	requireCompact bool, platform string, previousResponseCanMove, useUpstreamTokenCost bool,
+) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	originalExcludedCount := len(excludedIDs)
 	if NormalizeOpenAICompatiblePlatform(platform) == PlatformOpenAI {
 		excludedIDs = s.withOpenAISessionTimeoutExclusions(ctx, groupID, sessionHash, requestedModel, excludedIDs)
