@@ -88,7 +88,9 @@ jobs:
       with:
         path: .ci-go-cache
         key: sub2-go-${{ runner.arch }}-${{ hashFiles('backend/go.sum', 'Dockerfile') }}-${{ github.sha }}
-        restore-keys: sub2-go-${{ runner.arch }}-${{ hashFiles('backend/go.sum', 'Dockerfile') }}-
+        restore-keys: |
+          sub2-go-${{ runner.arch }}-${{ hashFiles('backend/go.sum', 'Dockerfile') }}-
+          sub2-go-${{ runner.arch }}-
     - name: Share Go compiler cache with BuildKit
       uses: reproducible-containers/buildkit-cache-dance@5b81f4d29dc8397a7d341dba3aeecc7ec54d6361
       with:

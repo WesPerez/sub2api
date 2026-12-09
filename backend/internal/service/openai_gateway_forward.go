@@ -201,6 +201,7 @@ func (s *OpenAIGatewayService) forwardResponsesAttempt(ctx context.Context, c *g
 	}
 
 	if account.IsOpenAIApiKey() {
+		apiKeyBodyChanged := false
 		if normalized, changed, normalizeErr := normalizeOpenAIParallelToolCallsWithoutTools(body, responsesLite); normalizeErr != nil {
 			return nil, normalizeErr
 		} else if changed {

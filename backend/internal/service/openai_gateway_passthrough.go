@@ -1625,13 +1625,14 @@ func sanitizeOpenAICapacityShedErrorCodeForClient(payload []byte) ([]byte, bool)
 	updated := payload
 	changed := false
 	for _, path := range []string{"response.error.code", "error.code", "code"} {
+		parent := ""
 		if path == "code" {
 			if gjson.GetBytes(updated, "type").String() != "error" ||
 				!gjson.GetBytes(updated, path).Exists() {
 				continue
 			}
 		} else {
-			parent := strings.TrimSuffix(path, ".code")
+			parent = strings.TrimSuffix(path, ".code")
 			if !gjson.GetBytes(updated, parent).Exists() {
 				continue
 			}
@@ -1648,7 +1649,10 @@ func sanitizeOpenAICapacityShedErrorCodeForClient(payload []byte) ([]byte, bool)
 			updated = next
 			changed = true
 		}
-		headersPath := parent + ".headers"
+		headersPath := "headers"
+		if parent != "" {
+			headersPath = parent + ".headers"
+		}
 		if headersResult := gjson.GetBytes(updated, headersPath); headersResult.IsObject() {
 			var removeKeys []string
 			remainingKeys := 0
@@ -1681,7 +1685,10 @@ func sanitizeOpenAICapacityShedErrorCodeForClient(payload []byte) ([]byte, bool)
 			}
 		}
 		for _, field := range openAICapacityShedRetryDelayFieldNames {
-			fieldPath := parent + "." + field
+			fieldPath := field
+			if parent != "" {
+				fieldPath = parent + "." + field
+			}
 			if !gjson.GetBytes(updated, fieldPath).Exists() {
 				continue
 			}
