@@ -152,6 +152,31 @@ class ImageEvidenceTests(unittest.TestCase):
         with self.assertRaises(evidence.EvidenceError):
             image.debug_evidence(f.github, REPO, reference, SHA, "sha256:" + "f" * 64)
 
+    def test_cache_lane_receipt_binds_source_and_publisher(self):
+        request_id = "11111111-1111-4111-8111-111111111111"
+        reference = "request-" + request_id
+        f = Fixture(True)
+        f.source.update(run_id=None, run_attempt=1, request_id=request_id, kind="dispatch_request",
+                        event="workflow_dispatch", dispatch_inputs_sha256="c" * 64,
+                        rejection={"status": 422, "message": evidence.DISPATCH_DISABLED,
+                                   "actions_enabled": True, "workflow_state": "active"})
+        f.receipt["schema_version"] = 4
+        f.builder["ref"] = "refs/heads/" + evidence.source_lane(31, image.WORKFLOW, "workflow_dispatch", image.REF)
+        f.builder["ref_contract"] = "source-lane-v1"
+        f.meta.update(source_run_id=reference, publisher_ref=f.builder["ref"],
+                      publisher_source_run_id=reference)
+        f.release["tag_name"] = "ci-fallback-" + reference
+        f.seal()
+        result = image.debug_evidence(f.github, REPO, reference, SHA, DIGEST)
+        self.assertEqual(result["builder"]["ref_contract"], "source-lane-v1")
+        self.assertEqual(result["publisher"]["ref"], f.builder["ref"])
+        result = image.resolve_publisher(f.github, REPO, SHA, DIGEST, f.provenance())
+        self.assertEqual(result["source_run_id"], reference)
+        f.receipt["builder"]["ref"] = "refs/heads/ci-fallback/cache-v1/" + "f" * 64
+        f.seal()
+        with self.assertRaisesRegex(evidence.EvidenceError, "cache lane"):
+            image.debug_evidence(f.github, REPO, reference, SHA, DIGEST)
+
     def test_substituted_metadata_is_rejected_on_both_routes(self):
         for backup in (False, True):
             for change in ({"source_run_id": "999"}, {"revision": "c" * 40},

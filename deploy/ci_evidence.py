@@ -24,7 +24,18 @@ REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 REQUEST = re.compile(r"request-([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\Z")
+BUILDER_SCOPE = re.compile(r"([1-9][0-9]*)-([1-9][0-9]*)-([1-9][0-9]*)\Z")
 DISPATCH_DISABLED = "Actions has been disabled for this repository."
+DISPATCH_USER_DISABLED = "Actions has been disabled for this user."
+
+
+def dispatch_disabled_kind(message):
+    if message == DISPATCH_DISABLED:
+        return "dispatch_disabled"
+    if message == DISPATCH_USER_DISABLED:
+        return "dispatch_user_disabled"
+    return None
+
 MAX_DOWNLOAD = 4 * 1024 * 1024
 MAX_DOCUMENT = 1024 * 1024
 BILLING_PREFIX = (
@@ -35,6 +46,10 @@ BILLING_PREFIX = (
 
 class EvidenceError(RuntimeError):
     pass
+
+
+class MissingReleaseArtifacts(EvidenceError):
+    """A complete successful inventory contains no run-bound release."""
 
 
 def require(condition, message):
@@ -60,7 +75,7 @@ def source_id(value):
 
 def valid_rejection(rejection):
     return (isinstance(rejection, dict) and rejection.get("status") == 422 and
-            rejection.get("message") == DISPATCH_DISABLED and
+            dispatch_disabled_kind(rejection.get("message")) is not None and
             rejection.get("actions_enabled") is True and rejection.get("workflow_state") == "active")
 
 
@@ -95,7 +110,9 @@ class GitHub:
     """Use the current primary read credentials, without exposing their value."""
 
     def download(self, path, *, binary=False):
-        require(path.startswith("repos/") and ".." not in path, "Invalid API path")
+        comparison = re.fullmatch(
+            r"repos/[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*/compare/[a-f0-9]{40}\.\.\.[a-f0-9]{40}", path)
+        require(path.startswith("repos/") and (".." not in path or comparison), "Invalid API path")
         args = ["/usr/bin/gh", "api", "--hostname", "github.com", path]
         # Actions archives are JSON API redirect endpoints; octet-stream returns
         # HTTP 415 there. Release assets require octet-stream to return bytes.
@@ -133,13 +150,14 @@ class GitHub:
         raise EvidenceError("Evidence list exceeds pagination limit")
 
 
-def billing_blocked(github, repository, run):
+def billing_blocked(github, repository, run, jobs=None):
     if run.get("status") != "completed" or run.get("conclusion") != "failure":
         return False
     attempt = int(run.get("run_attempt", 1))
-    jobs = github.pages(
-        f"repos/{repository}/actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs"
-    )
+    if jobs is None:
+        jobs = github.pages(
+            f"repos/{repository}/actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs"
+        )
     failed = [job for job in jobs if job.get("conclusion") == "failure"]
     if not failed or any(job.get("conclusion") not in ("failure", "skipped") for job in jobs):
         return False
@@ -193,10 +211,15 @@ def checked_download(github, path, expected, size=None):
 def release_artifacts(github, repository, run, *, optional=False):
     """Read run-bound ZIP assets; completed CI, not a Release label, proves success."""
     tag = f"ci-artifacts-{run['id']}-{run['run_attempt']}"
-    matches = [item for item in github.pages(f"repos/{repository}/releases")
+    releases = github.pages(f"repos/{repository}/releases")
+    require(isinstance(releases, list) and all(isinstance(item, dict) for item in releases),
+            "Invalid CI release inventory")
+    matches = [item for item in releases
                if item.get("tag_name") == tag]
     if not matches and optional:
         return []
+    if not matches:
+        raise MissingReleaseArtifacts("Required CI artifact release is missing")
     require(len(matches) == 1, "Exactly one CI artifact release is required")
     release = matches[0]
     expected = {"schema_version": 1, "kind": "ci-release-artifacts",
@@ -228,7 +251,43 @@ def release_artifacts(github, repository, run, *, optional=False):
     return result
 
 
-def verified_run(github, repository, run_id, workflow, ref, sha, required_jobs=()):
+def source_lane(repository_id, workflow, event, ref):
+    """Versioned cache scope: never shared between workflows, events or source refs."""
+    require(positive(repository_id) and event in ('push', 'workflow_dispatch')
+            and isinstance(ref, str) and ref.startswith('refs/heads/') and len(ref) > 11
+            and isinstance(workflow, str) and re.fullmatch(r'\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml', workflow),
+            'Unsupported source cache lane')
+    identity = json.dumps([repository_id, workflow, event, ref], separators=(',', ':')).encode()
+    return 'ci-fallback/cache-v1/' + hashlib.sha256(identity).hexdigest()
+
+
+def check_source_lane_contract(source, builder):
+    require(isinstance(source, dict) and isinstance(builder, dict), 'Invalid cache lane identity')
+    request = source.get('request_id')
+    require(isinstance(request, str) and REQUEST.fullmatch('request-' + request)
+            and source.get('run_id') is None and source.get('run_attempt') == 1,
+            'Cache lane requires a valid source request')
+    require(source.get('kind') in ('routed_request', 'dispatch_request'), 'Invalid cache lane source kind')
+    if source['kind'] == 'routed_request':
+        require(valid_authorization(source.get('authorization')), 'Invalid cache lane authorization')
+    else:
+        require(source.get('event') == 'workflow_dispatch' and valid_rejection(source.get('rejection')),
+                'Invalid cache lane dispatch rejection')
+    require(builder.get('ref_contract') == 'source-lane-v1'
+            and builder.get('ref') == 'refs/heads/' + source_lane(source.get('repository_id'),
+                source.get('workflow_path'), source.get('event'), source.get('ref'))
+            and builder.get('sha') == source.get('sha')
+            and isinstance(source.get('sha'), str) and SHA.fullmatch(source['sha'])
+            and builder.get('workflow_path') == source.get('workflow_path')
+            and builder.get('event') == 'workflow_dispatch'
+            and all(positive(builder.get(key)) for key in ('repository_id', 'run_id', 'run_attempt')),
+            'Invalid cache lane builder contract')
+
+
+def verified_run(github, repository, run_id, workflow, ref, sha, required_jobs=(), *, builder_scope=None, expected_event=None):
+    require(expected_event in (None, 'push', 'pull_request', 'workflow_dispatch'), 'Invalid expected source event')
+    require(builder_scope is None or (isinstance(builder_scope, str) and BUILDER_SCOPE.fullmatch(builder_scope)),
+            "Invalid explicit builder scope")
     run_id = source_id(run_id)
     request_id = REQUEST.fullmatch(run_id)[1] if isinstance(run_id, str) else None
     require(REPO.fullmatch(repository) and SHA.fullmatch(sha), "Invalid source identity")
@@ -259,6 +318,7 @@ def verified_run(github, repository, run_id, workflow, ref, sha, required_jobs=(
     receipt_digest = None
     inputs_digest = None
     if not request_id and run.get("conclusion") == "success":
+        require(builder_scope is None, "A primary success cannot select standby evidence")
         jobs = github.pages(f"repos/{repository}/actions/runs/{run_id}/attempts/{run['run_attempt']}/jobs", "jobs")
         # Sub2API has no intentional skipped job on these two workflows.
         check_jobs(jobs, required_jobs)
@@ -273,8 +333,9 @@ def verified_run(github, repository, run_id, workflow, ref, sha, required_jobs=(
         if not request_id:
             require(billing_blocked(github, repository, run), "Primary failure is not a pure billing rejection")
         route = "backup"
+        tag = f"ci-fallback-{run_id}" + ("--" + builder_scope if builder_scope else "")
         matches = [item for item in github.pages(f"repos/{repository}/releases")
-                   if item.get("tag_name") == f"ci-fallback-{run_id}"]
+                   if item.get("tag_name") == tag]
         require(len(matches) == 1, "Exactly one preserved standby release is required")
         release = matches[0]
         require(release.get("draft") is True and release.get("target_commitish") == sha and
@@ -288,17 +349,19 @@ def verified_run(github, repository, run_id, workflow, ref, sha, required_jobs=(
                                receipt_asset.get("digest"), receipt_asset.get("size"))
         receipt_digest = digest(raw)
         receipt = document(raw)
-        require(receipt.get("schema_version") in ((2, 3) if request_id else (1,)) and receipt.get("kind") == "ci-fallback-receipt",
+        require(receipt.get("schema_version") in ((2, 3, 4) if request_id else (1,)) and receipt.get("kind") == "ci-fallback-receipt",
                 "Unsupported standby receipt")
         recorded = receipt["source"]
-        if request_id and receipt.get('schema_version') == 3:
+        routed = receipt.get('schema_version') == 3 or (receipt.get('schema_version') == 4
+                                                       and recorded.get('kind') == 'routed_request')
+        if request_id and routed:
             require(recorded.get('kind') == 'routed_request' and recorded.get('event') in ('push', 'workflow_dispatch'),
                     'Unsupported routed deployment event')
             source.update(kind='routed_request', event=recorded['event'])
             conclusion = 'billing_cycle_skipped'
         require(all(recorded.get(key) == value for key, value in source.items()), "Standby receipt source mismatch")
         if request_id:
-            if receipt.get('schema_version') == 3:
+            if routed:
                 authorization = recorded.get('authorization')
                 require(valid_authorization(authorization) and authorization['account_id'] == metadata['owner']['id'],
                         'Invalid routed request authorization')
@@ -309,11 +372,20 @@ def verified_run(github, repository, run_id, workflow, ref, sha, required_jobs=(
         require(inputs_digest is None or (isinstance(inputs_digest, str) and
                 re.fullmatch(r"[0-9a-f]{64}", inputs_digest)), "Invalid dispatch input digest")
         builder = receipt["builder"]
+        if receipt.get('schema_version') == 4:
+            check_source_lane_contract(recorded, builder)
+        else:
+            require('ref_contract' not in builder, 'Legacy receipt cannot carry a cache lane contract')
         require(REPO.fullmatch(builder.get("repository", "")) and builder["repository"] != repository and
                 positive(builder.get("repository_id")) and builder["repository_id"] != metadata["id"] and
                 positive(builder.get("run_id")) and positive(builder.get("run_attempt")), "Invalid standby builder identity")
+        require(builder_scope is None or builder_scope == "-".join(str(builder[key])
+                for key in ("repository_id", "run_id", "run_attempt")), "Scoped preservation builder mismatch")
         expected_ref = (f"refs/heads/ci-fallback/{run_id}" if request_id else
                         f"refs/heads/ci-fallback/run-{run_id}-attempt-{run['run_attempt']}")
+        if receipt.get('schema_version') == 4:
+            require(builder.get('ref_contract') == 'source-lane-v1', 'Unsupported cache lane contract')
+            expected_ref = 'refs/heads/' + source_lane(metadata['id'], workflow, source['event'], ref)
         require(builder.get("sha") == sha and builder.get("workflow_path") == workflow and
                 builder.get("event") == "workflow_dispatch" and builder.get("ref") ==
                 expected_ref, "Standby builder revision/ref mismatch")
@@ -333,6 +405,7 @@ def verified_run(github, repository, run_id, workflow, ref, sha, required_jobs=(
         artifacts = [{**item, "download_path": f"repos/{repository}/releases/assets/" +
                       str(next(asset['id'] for asset in assets if asset['name'] == item['filename']))}
                      for item in preserved]
+    require(expected_event is None or source['event'] == expected_event, 'Source event differs from requested event')
     return {"route": route, "source": {**source, "conclusion": conclusion}, "builder": builder,
             "artifacts": artifacts, "receipt_digest": receipt_digest, "dispatch_inputs_sha256": inputs_digest}
 
@@ -345,9 +418,9 @@ def locate_artifact(verified, name):
     return item
 
 
-def read_artifact(github, repository, run_id, workflow, ref, sha, artifact, filename, required_jobs=()):
+def read_artifact(github, repository, run_id, workflow, ref, sha, artifact, filename, required_jobs=(), *, builder_scope=None):
     require(re.fullmatch(r"[A-Za-z0-9_.-]+\.json", filename), "Expected a single JSON filename")
-    verified = verified_run(github, repository, run_id, workflow, ref, sha, required_jobs)
+    verified = verified_run(github, repository, run_id, workflow, ref, sha, required_jobs, builder_scope=builder_scope)
     item = locate_artifact(verified, artifact)
     data = checked_download(github, item["download_path"], item["digest"],
                             item.get("size") if verified["route"] == "backup" else None)
@@ -365,10 +438,11 @@ def main(argv=None):
     parser.add_argument("--artifact", required=True)
     parser.add_argument("--file", required=True)
     parser.add_argument("--require-job", action="append", default=[])
+    parser.add_argument("--builder-scope", help="Exact repository-id/run-id/attempt as ID-ID-ID; defaults to original canonical proof")
     args = parser.parse_args(argv)
     try:
         result = read_artifact(GitHub(), args.repo, args.run_id, args.workflow, args.ref,
-                               args.sha, args.artifact, args.file, args.require_job)
+                               args.sha, args.artifact, args.file, args.require_job, builder_scope=args.builder_scope)
         print(json.dumps(result, sort_keys=True))
         return 0
     except (EvidenceError, OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile,

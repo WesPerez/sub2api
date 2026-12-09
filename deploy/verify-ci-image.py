@@ -12,6 +12,7 @@ from ci_evidence import EvidenceError, GitHub, check_jobs, read_artifact, requir
 
 WORKFLOW = ".github/workflows/docker-branch.yml"
 REF = "refs/heads/debug"
+CACHE_REF = re.compile(r"refs/heads/ci-fallback/cache-v1/[0-9a-f]{64}\Z")
 
 
 def publisher_metadata(meta, repository):
@@ -48,7 +49,8 @@ def validate_debug(result, repository, run_id, sha, image_digest=None):
         require(publisher["repository"] == repository and publisher["ref"] == REF or
                 re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", publisher["repository"]) and
                 publisher["repository"] != repository and
-                re.fullmatch(r"refs/heads/ci-fallback/(?:run-[1-9][0-9]*-attempt-[1-9][0-9]*|request-[0-9a-f-]{36})", publisher["ref"]),
+                (re.fullmatch(r"refs/heads/ci-fallback/(?:run-[1-9][0-9]*-attempt-[1-9][0-9]*|request-[0-9a-f-]{36})", publisher["ref"])
+                 or CACHE_REF.fullmatch(publisher["ref"])),
                 "Invalid reused publisher repository/ref")
     result["publisher"] = publisher
     return result
@@ -93,10 +95,22 @@ def resolve_publisher(github, repository, sha, image_digest, provenance):
     else:
         source = re.fullmatch(r"refs/heads/ci-fallback/run-([1-9][0-9]*)-attempt-([1-9][0-9]*)", builder_ref)
         request = REQUEST.fullmatch(builder_ref.removeprefix("refs/heads/ci-fallback/"))
-        require(source is not None or request is not None, "Unknown standby publisher ref")
-        reference = request[0] if request else int(source[1])
+        if CACHE_REF.fullmatch(builder_ref):
+            # A reusable lane does not encode its request UUID. Discover the
+            # preserved receipt by this exact publisher; debug_evidence below
+            # independently verifies its source scope, owner, SHA and artifacts.
+            references = [release["tag_name"].removeprefix("ci-fallback-")
+                          for release in github.pages(f"repos/{repository}/releases")
+                          if release.get("draft") is True and release.get("target_commitish") == sha
+                          and REQUEST.fullmatch(release.get("tag_name", "").removeprefix("ci-fallback-"))
+                          and f"Verified standby run: {builder_repo}#{run_id}" in release.get("body", "").splitlines()]
+            require(len(references) == 1, "Exactly one preserved cache-lane publisher is required")
+            reference = references[0]
+        else:
+            require(source is not None or request is not None, "Unknown standby publisher ref")
+            reference = request[0] if request else int(source[1])
         result = debug_evidence(github, repository, reference, sha, image_digest)
-        require(result["route"] == "backup" and result["source"]["run_attempt"] == (1 if request else int(source[2])) and
+        require(result["route"] == "backup" and result["source"]["run_attempt"] == (int(source[2]) if source else 1) and
                 all(str(result["builder"][k]) == v for k, v in publisher.items()) and
                 result["publisher"] == publisher,
                 "Original standby publisher does not match its preserved receipt")

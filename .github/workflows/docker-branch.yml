@@ -84,7 +84,7 @@ jobs:
       id: buildx
     - name: Restore compiled Go dependencies
       id: go-cache
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: .ci-go-cache
         key: sub2-go-${{ runner.arch }}-${{ hashFiles('backend/go.sum', 'Dockerfile') }}-${{ github.sha }}
@@ -95,7 +95,9 @@ jobs:
       uses: reproducible-containers/buildkit-cache-dance@5b81f4d29dc8397a7d341dba3aeecc7ec54d6361
       with:
         cache-map: '{".ci-go-cache": {"target": "/root/.cache/go-build", "id": "sub2api-gobuild"}}'
-        skip-extraction: ${{ steps.go-cache.outputs.cache-hit == 'true' }}
+        # Export explicitly below: avoid loading a second image containing the
+        # entire compiler cache during post-job cleanup.
+        skip-extraction: true
         builder: ${{ steps.buildx.outputs.name }}
     - name: Login to GitHub Container Registry
       uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
@@ -232,6 +234,8 @@ jobs:
         else
           echo 'enabled=false' >> "$GITHUB_OUTPUT"
         fi
+    - name: Verify image delivery evidence compatibility
+      run: python3 deploy/tests/verify-ci-image-test.py
     - name: Build the candidate image once
       id: push_sha
       if: steps.existing.outputs.exists != 'true'
@@ -255,6 +259,33 @@ jobs:
           org.opencontainers.image.revision=${{ github.sha }}
           org.opencontainers.image.ref.name=debug
         cache-to: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache-debug,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
+    - name: Export Go compiler cache directly from BuildKit
+      id: export-go-cache
+      if: steps.existing.outputs.exists != 'true' && steps.go-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      env:
+        BUILDER: ${{ steps.buildx.outputs.name }}
+      run: |
+        set -euo pipefail
+        cache_context="$(mktemp -d "$RUNNER_TEMP/sub2-go-cache.XXXXXX")"
+        trap 'rm -rf "$cache_context"' EXIT
+        cat > "$cache_context/Dockerfile" <<'EOF'
+        FROM alpine:3.21 AS cache-copy
+        RUN --mount=type=cache,id=sub2api-gobuild,target=/go-cache \
+            mkdir /export && cp -a /go-cache/. /export/ && \
+            test -n "$(find /export -mindepth 1 -print -quit)"
+        FROM scratch
+        COPY --from=cache-copy /export/ /
+        EOF
+        docker buildx build --builder "$BUILDER" --no-cache \
+          --output type=local,dest=.ci-go-cache "$cache_context"
+    - name: Save Go compiler cache
+      if: steps.export-go-cache.outcome == 'success'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: .ci-go-cache
+        key: ${{ steps.go-cache.outputs.cache-primary-key }}
     - name: Resolve published debug-sha digest
       id: publish_sha
       env:
