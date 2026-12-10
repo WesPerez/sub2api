@@ -179,8 +179,6 @@ type grokMediaEligibilityProber interface {
 	ProbeMediaEligibility(ctx context.Context, accountID int64) (bool, string, error)
 }
 
-const maxOpenAIFirstOutputTimeoutSwitches = 1
-
 func openAIForwardSucceededForScheduling(result *service.OpenAIForwardResult) bool {
 	return result.SucceededForScheduling()
 }
@@ -403,7 +401,7 @@ func NewOpenAIGatewayHandler(
 	cfg *config.Config,
 ) *OpenAIGatewayHandler {
 	pingInterval := defaultPingInterval
-	maxAccountSwitches := 3
+	maxAccountSwitches := 10
 	if cfg != nil {
 		pingInterval = time.Duration(cfg.Concurrency.PingInterval) * time.Second
 		if cfg.Gateway.MaxAccountSwitches > 0 {
@@ -794,7 +792,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
-	firstOutputTimeoutSwitchCount := 0
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
@@ -893,7 +890,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
-			if errors.Is(err, service.ErrOpenAISessionTimeoutCapacity) {
+			if errors.Is(err, service.ErrOpenAISessionExclusionCapacity) {
 				markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Upstream capacity is temporarily unavailable. Please retry later.", streamStarted)
 				return
@@ -1163,7 +1160,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			return
 		}
 		if budgetTerminated {
-			h.gatewayService.RecordOpenAISessionFirstOutputTimeout(c.Request.Context(), apiKey.GroupID, sessionHash, forwardModel, account, err)
 			h.gatewayService.RecordOpenAISessionBindingInvalidation(c.Request.Context(), apiKey.GroupID, sessionHash, forwardModel, account, err)
 			return
 		}
@@ -1233,10 +1229,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			})
 		}
 		if err != nil {
-			// A confirmed upstream first-output timeout remains a failed attempt
-			// even when the outer Router has already canceled this HTTP request.
-			// Persist its session-scoped exclusion before either disconnect return.
-			h.gatewayService.RecordOpenAISessionFirstOutputTimeout(c.Request.Context(), apiKey.GroupID, sessionHash, forwardModel, account, err)
+			// A structured session-binding rejection may need a scoped exclusion;
+			// first-output timeouts are never stored in that cache.
 			h.gatewayService.RecordOpenAISessionBindingInvalidation(c.Request.Context(), apiKey.GroupID, sessionHash, forwardModel, account, err)
 			if result != nil && result.ClientDisconnect {
 				reqLog.Info("openai.client_disconnected",
@@ -1288,10 +1282,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						return
 					}
 					if budgetExhausted(failoverErr) {
-						return
-					}
-					if openAIFirstOutputFailoverExhausted(failoverErr, &firstOutputTimeoutSwitchCount) {
-						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
 					lastFailoverErr = failoverErr
@@ -4838,17 +4828,6 @@ func openAIRequestAllowsFailoverReplay(c *gin.Context) bool {
 		return false
 	}
 	return !failoverClientGone(c)
-}
-
-func openAIFirstOutputFailoverExhausted(failoverErr *service.UpstreamFailoverError, switchCount *int) bool {
-	if failoverErr == nil || !failoverErr.SafeToFailoverAfterWrite || switchCount == nil {
-		return false
-	}
-	if *switchCount >= maxOpenAIFirstOutputTimeoutSwitches {
-		return true
-	}
-	*switchCount = *switchCount + 1
-	return false
 }
 
 // errorResponse returns OpenAI API format error response

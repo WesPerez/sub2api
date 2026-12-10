@@ -70,30 +70,27 @@ func newOpenAIResponsesFailoverTestHandlerWithRuntime(t *testing.T, upstream ser
 }
 
 func newOpenAIResponsesFailoverTestHandlerForPlatform(t *testing.T, upstream service.HTTPUpstream, cache service.GatewayCache, accountConcurrency int, concurrencyCache service.ConcurrencyCache, platform string, channels ...*service.ChannelService) *OpenAIGatewayHandler {
+	return newOpenAIResponsesFailoverTestHandlerWithAccountCount(t, upstream, cache, accountConcurrency, concurrencyCache, platform, 2, nil, channels...)
+}
+
+func newOpenAIResponsesFailoverTestHandlerWithAccountCount(t *testing.T, upstream service.HTTPUpstream, cache service.GatewayCache, accountConcurrency int, concurrencyCache service.ConcurrencyCache, platform string, accountCount int, usageRepo service.UsageLogRepository, channels ...*service.ChannelService) *OpenAIGatewayHandler {
 	t.Helper()
-	accounts := []service.Account{
-		{
-			ID:          1,
-			Name:        "responses-account-1",
-			Platform:    service.PlatformOpenAI,
-			Type:        service.AccountTypeOAuth,
-			Status:      service.StatusActive,
-			Schedulable: true,
-			Concurrency: accountConcurrency,
-			Priority:    0,
-			Credentials: map[string]any{"access_token": "token-1"},
-		},
-		{
-			ID:          2,
-			Name:        "responses-account-2",
-			Platform:    service.PlatformOpenAI,
-			Type:        service.AccountTypeOAuth,
-			Status:      service.StatusActive,
-			Schedulable: true,
-			Concurrency: accountConcurrency,
-			Priority:    1,
-			Credentials: map[string]any{"access_token": "token-2"},
-		},
+	if accountCount < 1 {
+		t.Fatalf("accountCount must be positive, got %d", accountCount)
+	}
+	accounts := make([]service.Account, accountCount)
+	for i := range accounts {
+		id := int64(i + 1)
+		accountPlatform := platform
+		if accountPlatform == "" {
+			accountPlatform = service.PlatformOpenAI
+		}
+		accounts[i] = service.Account{
+			ID: id, Name: fmt.Sprintf("responses-account-%d", id), Platform: accountPlatform,
+			Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true,
+			Concurrency: accountConcurrency, Priority: i,
+			Credentials: map[string]any{"access_token": fmt.Sprintf("token-%d", id)},
+		}
 	}
 	var channelService *service.ChannelService
 	if len(channels) > 0 {
@@ -101,6 +98,7 @@ func newOpenAIResponsesFailoverTestHandlerForPlatform(t *testing.T, upstream ser
 	}
 	accountRepo := openAIImagesFailoverAccountRepo{accounts: accounts}
 	cfg := &config.Config{RunMode: config.RunModeSimple}
+	cfg.Default.RateMultiplier = 1
 	if cache != nil {
 		cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 1
 		for i := range accounts {
@@ -122,7 +120,7 @@ func newOpenAIResponsesFailoverTestHandlerForPlatform(t *testing.T, upstream ser
 	}
 	gatewayService := service.NewOpenAIGatewayService(
 		accountRepo,
-		nil,
+		usageRepo,
 		nil,
 		nil,
 		nil,
@@ -131,11 +129,11 @@ func newOpenAIResponsesFailoverTestHandlerForPlatform(t *testing.T, upstream ser
 		cfg,
 		nil,
 		gatewayConcurrency,
-		nil,
+		service.NewBillingService(cfg, nil),
 		nil,
 		nil,
 		upstream,
-		nil,
+		&service.DeferredService{},
 		nil,
 		nil,
 		nil,
@@ -161,6 +159,89 @@ func newOpenAIResponsesFailoverTestHandlerForPlatform(t *testing.T, upstream ser
 	return handler
 }
 
+type timeoutThenSuccessUpstream struct {
+	service.HTTPUpstream
+	mu         sync.Mutex
+	accountIDs []int64
+}
+
+func (u *timeoutThenSuccessUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
+	u.mu.Lock()
+	u.accountIDs = append(u.accountIDs, accountID)
+	attempt := len(u.accountIDs)
+	u.mu.Unlock()
+	if attempt < 5 {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}
+	stream := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+		Body: io.NopCloser(strings.NewReader(stream)), Request: req}, nil
+}
+
+func (u *timeoutThenSuccessUpstream) attemptedAccounts() []int64 {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]int64(nil), u.accountIDs...)
+}
+
+func TestResponsesFirstOutputTimeoutSwitchesBeyondThreeAccountsWithoutCooling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := &timeoutThenSuccessUpstream{}
+	cache := &handlerSessionExclusionCache{}
+	usageRepo := &compositePoolUsageLogRepo{}
+	h := newOpenAIResponsesFailoverTestHandlerWithAccountCount(t, upstream, cache, 0, nil, service.PlatformOpenAI, 5, usageRepo)
+	h.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 1
+	h.cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds = 1
+	h.cfg.Gateway.OpenAIResponsesFirstOutputBudgetSeconds = 20
+	c, rec := newOpenAIResponsesFailoverTestContext(t, context.Background())
+	body := []byte(`{"model":"gpt-5.2","stream":true,"input":"hello"}`)
+	c.Request.Body = io.NopCloser(bytes.NewReader(body))
+	c.Request.ContentLength = int64(len(body))
+	c.Request.Header.Set("session_id", "timeout-session")
+	h.Responses(c)
+	require.Equal(t, []int64{1, 2, 3, 4, 5}, upstream.attemptedAccounts(), "normal configured switch limit must permit more than three accounts")
+	require.False(t, cache.recorded, "first-output failures are request scoped and do not create a later-request cooldown")
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"delta":"ok"`)
+	logs := usageRepo.snapshot()
+	require.Len(t, logs, 1, "the successful attempt must finish usage recording without a recovered panic")
+	require.Equal(t, int64(5), logs[0].AccountID)
+	require.Equal(t, 1, logs[0].InputTokens)
+	require.Equal(t, 1, logs[0].OutputTokens)
+}
+
+type responseFailAfterVisibleUpstream struct {
+	service.HTTPUpstream
+	calls int
+}
+
+func (u *responseFailAfterVisibleUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	u.calls++
+	stream := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"already visible\"}\n\n" +
+		"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1},\"error\":{\"code\":\"server_error\",\"message\":\"after output\"}}}\n\n"
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+		Body: io.NopCloser(strings.NewReader(stream)), Request: req}, nil
+}
+
+func TestResponsesFirstOutputRetryStopsAfterVisibleOutput(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := &responseFailAfterVisibleUpstream{}
+	usageRepo := &compositePoolUsageLogRepo{}
+	h := newOpenAIResponsesFailoverTestHandlerWithAccountCount(t, upstream, nil, 0, nil, service.PlatformOpenAI, 5, usageRepo)
+	c, rec := newOpenAIResponsesFailoverTestContext(t, context.Background())
+	body := []byte(`{"model":"gpt-5.2","stream":true,"input":"hello"}`)
+	c.Request.Body = io.NopCloser(bytes.NewReader(body))
+	c.Request.ContentLength = int64(len(body))
+	h.Responses(c)
+	require.Equal(t, 1, upstream.calls, "output already delivered to the client must never be replayed")
+	require.Equal(t, 1, strings.Count(rec.Body.String(), "already visible"))
+	logs := usageRepo.snapshot()
+	require.Len(t, logs, 1, "partial output must complete usage recording without a recovered panic")
+	require.Equal(t, int64(1), logs[0].AccountID)
+}
+
 type canceledFirstOutputUpstream struct {
 	service.HTTPUpstream
 	cancelClient context.CancelFunc
@@ -174,7 +255,7 @@ func (u *canceledFirstOutputUpstream) Do(req *http.Request, _ string, _ int64, _
 	return nil, req.Context().Err()
 }
 
-type handlerSessionTimeoutCache struct {
+type handlerSessionExclusionCache struct {
 	service.GatewayCache
 	accountID      int64
 	recorded       bool
@@ -185,35 +266,35 @@ type handlerSessionTimeoutCache struct {
 	failedAccount  int64
 }
 
-func (c *handlerSessionTimeoutCache) GetSessionAccountID(context.Context, int64, string) (int64, error) {
+func (c *handlerSessionExclusionCache) GetSessionAccountID(context.Context, int64, string) (int64, error) {
 	return c.accountID, nil
 }
-func (c *handlerSessionTimeoutCache) SetSessionAccountID(_ context.Context, _ int64, _ string, id int64, _ time.Duration) error {
+func (c *handlerSessionExclusionCache) SetSessionAccountID(_ context.Context, _ int64, _ string, id int64, _ time.Duration) error {
 	c.accountID = id
 	return nil
 }
-func (c *handlerSessionTimeoutCache) RefreshSessionTTL(context.Context, int64, string, time.Duration) error {
+func (c *handlerSessionExclusionCache) RefreshSessionTTL(context.Context, int64, string, time.Duration) error {
 	return nil
 }
-func (c *handlerSessionTimeoutCache) DeleteSessionAccountID(context.Context, int64, string) error {
+func (c *handlerSessionExclusionCache) DeleteSessionAccountID(context.Context, int64, string) error {
 	c.accountID = 0
 	return nil
 }
-func (c *handlerSessionTimeoutCache) GetOpenAISessionTimeoutAccounts(context.Context, int64, string, string) ([]int64, error) {
+func (c *handlerSessionExclusionCache) GetOpenAISessionAccountExclusions(context.Context, int64, string, string) ([]int64, error) {
 	return c.excluded, nil
 }
-func (c *handlerSessionTimeoutCache) RecordOpenAISessionTimeout(ctx context.Context, group int64, session string, model string, account int64, _ time.Duration) error {
+func (c *handlerSessionExclusionCache) RecordOpenAISessionAccountExclusion(ctx context.Context, group int64, session string, model string, account int64, _ time.Duration) error {
 	c.recorded = true
 	c.contextErr = ctx.Err()
 	c.group, c.session, c.model, c.failedAccount = group, session, model, account
 	return c.contextErr
 }
 
-func TestResponsesRecordsConfirmedTimeoutBeforeDisconnectedReturn(t *testing.T) {
+func TestResponsesConfirmedTimeoutDoesNotCreateSessionExclusionAfterDisconnect(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cache := &handlerSessionTimeoutCache{}
+	cache := &handlerSessionExclusionCache{}
 	upstream := &canceledFirstOutputUpstream{cancelClient: cancel}
 	handler := newOpenAIResponsesFailoverTestHandlerWithTimeoutCache(t, upstream, cache)
 	c, rec := newOpenAIResponsesFailoverTestContext(t, ctx)
@@ -222,20 +303,15 @@ func TestResponsesRecordsConfirmedTimeoutBeforeDisconnectedReturn(t *testing.T) 
 	c.Request.ContentLength = int64(len(body))
 	c.Request.Header.Set("session_id", "timeout-session")
 	handler.Responses(c)
-	require.True(t, cache.recorded, "confirmed timeout must survive the early client-gone return")
-	require.NoError(t, cache.contextErr)
-	require.Equal(t, int64(3131), cache.group)
-	require.Equal(t, service.DeriveSessionHashFromSeed("timeout-session"), cache.session)
-	require.Equal(t, "gpt-5.1", cache.model)
-	require.Equal(t, int64(1), cache.failedAccount)
+	require.False(t, cache.recorded, "first-output timeouts must not cool or exclude an account for later requests")
 	require.Equal(t, 1, upstream.calls, "cancellation must not trigger another upstream attempt")
 	require.Equal(t, statusClientClosedRequest, c.Writer.Status())
 	require.Zero(t, rec.Body.Len())
 }
 
-func TestResponsesSessionTimeoutExhaustionReturnsRetryableCapacity(t *testing.T) {
+func TestResponsesSessionBindingExclusionExhaustionReturnsCapacity(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	cache := &handlerSessionTimeoutCache{excluded: []int64{1, 2}}
+	cache := &handlerSessionExclusionCache{excluded: []int64{1, 2}}
 	upstream := &openAIResponsesFailoverCancelUpstream{}
 	handler := newOpenAIResponsesFailoverTestHandlerWithTimeoutCache(t, upstream, cache)
 	c, rec := newOpenAIResponsesFailoverTestContext(t, context.Background())
@@ -341,7 +417,7 @@ func (u *budgetMixedUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*
 func TestResponsesFirstOutputBudgetIncludesSlow429AndNextAttempt(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	upstream := &budgetMixedUpstream{}
-	handler := newOpenAIResponsesFailoverTestHandlerWithTimeoutCache(t, upstream, &handlerSessionTimeoutCache{})
+	handler := newOpenAIResponsesFailoverTestHandlerWithTimeoutCache(t, upstream, &handlerSessionExclusionCache{})
 	handler.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 60
 	handler.cfg.Gateway.OpenAIResponsesFirstOutputBudgetSeconds = 1
 	c, rec := newOpenAIResponsesFailoverTestContext(t, context.Background())
@@ -370,7 +446,7 @@ func (*delayedBudgetRequestBody) Close() error { return nil }
 
 func TestResponsesFirstOutputBudgetIncludesBodyPreparation(t *testing.T) {
 	upstream := &budgetMixedUpstream{}
-	handler := newOpenAIResponsesFailoverTestHandlerWithTimeoutCache(t, upstream, &handlerSessionTimeoutCache{})
+	handler := newOpenAIResponsesFailoverTestHandlerWithTimeoutCache(t, upstream, &handlerSessionExclusionCache{})
 	handler.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 60
 	handler.cfg.Gateway.OpenAIResponsesFirstOutputBudgetSeconds = 1
 	c, rec := newOpenAIResponsesFailoverTestContext(t, context.Background())
@@ -524,7 +600,7 @@ func (u *budgetAnthropicBridgeUpstream) Do(req *http.Request, _ string, _ int64,
 
 func TestResponsesFirstOutputBudgetReachesAnthropicBridgeFromHandler(t *testing.T) {
 	up := &budgetAnthropicBridgeUpstream{}
-	h := newOpenAIResponsesFailoverTestHandlerForPlatform(t, up, &handlerSessionTimeoutCache{}, 0, nil, service.PlatformKimi)
+	h := newOpenAIResponsesFailoverTestHandlerForPlatform(t, up, &handlerSessionExclusionCache{}, 0, nil, service.PlatformKimi)
 	h.cfg.Gateway.OpenAIResponsesFirstOutputBudgetSeconds = 1
 	h.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 60
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -565,7 +641,7 @@ func TestResponsesBudgetFlushesTerminalBeforeAccountRelease(t *testing.T) {
 	var allowOnce sync.Once
 	unblock := func() { allowOnce.Do(func() { close(gate.allowRelease) }) }
 	defer unblock()
-	h := newOpenAIResponsesFailoverTestHandlerWithRuntime(t, &budgetWaitUpstream{}, &handlerSessionTimeoutCache{}, 1, gate)
+	h := newOpenAIResponsesFailoverTestHandlerWithRuntime(t, &budgetWaitUpstream{}, &handlerSessionExclusionCache{}, 1, gate)
 	h.cfg.Gateway.OpenAIResponsesFirstOutputBudgetSeconds = 1
 	h.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 60
 	c, rec := newOpenAIResponsesFailoverTestContext(t, context.Background())
@@ -618,7 +694,7 @@ func TestResponsesBudgetTerminalPrecedesBlockedLogger(t *testing.T) {
 	unblock := func() { once.Do(func() { close(gate.resume) }) }
 	defer unblock()
 	log := zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), gate, zapcore.DebugLevel))
-	h := newOpenAIResponsesFailoverTestHandlerWithTimeoutCache(t, &budgetWaitUpstream{}, &handlerSessionTimeoutCache{})
+	h := newOpenAIResponsesFailoverTestHandlerWithTimeoutCache(t, &budgetWaitUpstream{}, &handlerSessionExclusionCache{})
 	h.cfg.Gateway.OpenAIResponsesFirstOutputBudgetSeconds = 1
 	ctx := service.WithOpenAIResponsesFirstOutputDeadline(logger.IntoContext(context.Background(), log), time.Now().Add(-time.Second))
 	c, rec := newOpenAIResponsesFailoverTestContext(t, ctx)
@@ -685,7 +761,7 @@ func TestResponsesTimeoutRetryDoesNotWaitForOldAccountRelease(t *testing.T) {
 	unblock := func() { once.Do(func() { close(gate.resume) }) }
 	defer unblock()
 	up := &budgetRetryAfterTimeoutUpstream{backup: make(chan struct{})}
-	h := newOpenAIResponsesFailoverTestHandlerWithRuntime(t, up, &handlerSessionTimeoutCache{}, 1, gate)
+	h := newOpenAIResponsesFailoverTestHandlerWithRuntime(t, up, &handlerSessionExclusionCache{}, 1, gate)
 	h.cfg.Gateway.OpenAIResponsesFirstOutputBudgetSeconds = 5
 	c, rec := newOpenAIResponsesFailoverTestContext(t, context.Background())
 	body := []byte(`{"model":"gpt-5.1","stream":false,"input":"hello"}`)
@@ -742,7 +818,7 @@ func TestSessionBindingRejectionRecordsRoutingModelAcrossHandlers(t *testing.T) 
 	gin.SetMode(gin.TestMode)
 	for _, protocol := range []string{"responses", "chat", "messages"} {
 		t.Run(protocol, func(t *testing.T) {
-			cache := &handlerSessionTimeoutCache{}
+			cache := &handlerSessionExclusionCache{}
 			upstream := &sessionBindingInvalidationUpstream{}
 			channels := service.NewChannelService(&openAIWSUsageHandlerChannelRepoStub{
 				channels: []service.Channel{{ID: 7701, Name: "binding-regression", Status: service.StatusActive,
@@ -770,7 +846,7 @@ func TestSessionBindingRejectionRecordsRoutingModelAcrossHandlers(t *testing.T) 
 				handler.Messages(c)
 			}
 			require.Equal(t, []int64{1, 2}, upstream.ids, "a rejected binding must not retry the same account")
-			require.True(t, cache.recorded)
+			require.True(t, cache.recorded, "explicit session_binding_invalidated must retain its scoped exclusion")
 			require.Equal(t, int64(3131), cache.group)
 			require.Equal(t, service.DeriveSessionHashFromSeed("binding-session"), cache.session)
 			require.Equal(t, "mapped-model", cache.model)

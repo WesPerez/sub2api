@@ -3553,15 +3553,15 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("gateway.max_same_account_retries_gemini must be between 0-10")
 	}
 	if c.Gateway.OpenAIFirstOutputTimeoutSeconds < 0 || c.Gateway.OpenAIFirstOutputTimeoutSeconds > 600 ||
-		(c.Gateway.OpenAIFirstOutputTimeoutSeconds > 0 && c.Gateway.OpenAIFirstOutputTimeoutSeconds < 30) {
-		return fmt.Errorf("gateway.openai_first_output_timeout_seconds must be 0 or between 30-600 seconds")
+		(c.Gateway.OpenAIFirstOutputTimeoutSeconds > 0 && c.Gateway.OpenAIFirstOutputTimeoutSeconds < 20) {
+		return fmt.Errorf("gateway.openai_first_output_timeout_seconds must be 0 or between 20-600 seconds")
 	}
-	if n := c.Gateway.OpenAIResponsesFirstOutputBudgetSeconds; n < 0 || n > 1800 || (n > 0 && n < 30) {
-		return fmt.Errorf("gateway.openai_responses_first_output_budget_seconds must be 0 or between 30-1800 seconds")
+	if n := c.Gateway.OpenAIResponsesFirstOutputBudgetSeconds; n < 0 || n > 1800 || (n > 0 && n < 20) {
+		return fmt.Errorf("gateway.openai_responses_first_output_budget_seconds must be 0 or between 20-1800 seconds")
 	}
 	if c.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds < 0 || c.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds > 1800 ||
-		(c.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds > 0 && c.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds < 30) {
-		return fmt.Errorf("gateway.openai_high_effort_first_output_timeout_seconds must be 0 or between 30-1800 seconds")
+		(c.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds > 0 && c.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds < 20) {
+		return fmt.Errorf("gateway.openai_high_effort_first_output_timeout_seconds must be 0 or between 20-1800 seconds")
 	}
 	if c.Gateway.Live.MaxSessionDurationSeconds <= 0 {
 		c.Gateway.Live.MaxSessionDurationSeconds = 3600

@@ -1065,25 +1065,26 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete after timeout")
 			}
 			logger.LegacyPrintf("service.openai_gateway", "Stream data interval timeout: account=%d model=%s interval=%s", account.ID, originalModel, streamInterval)
-			// 处理流超时，可能标记账户为临时不可调度或错误状态
+			if account != nil && account.Platform == PlatformOpenAI &&
+				!openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush {
+				_ = resp.Body.Close()
+				// Only keepalive comments can have reached the client. Treat this as
+				// the request's first-output failure so it is not persisted as an
+				// account health penalty; the handler's normal switch limit and
+				// shared pre-output budget bound further attempts.
+				failoverErr := s.newOpenAIFirstOutputTimeoutError(
+					ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
+					startTime, originalModel, reasoningEffort, streamInterval, "stream_idle", resp.Header,
+				)
+				return resultWithUsage(), failoverErr
+			}
+			// A timeout before the first OpenAI output is request-scoped: the
+			// handler may try another account. Account penalties apply only after
+			// a stream has begun and then stopped progressing.
 			if s.rateLimitService != nil {
 				maintenanceCtx, cancelMaintenance := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 				s.rateLimitService.HandleStreamTimeout(maintenanceCtx, account, originalModel)
 				cancelMaintenance()
-			}
-			if account != nil && account.Platform == PlatformOpenAI &&
-				!openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush {
-				_ = resp.Body.Close()
-				failoverErr := s.newOpenAIStreamFailoverErrorWithModel(
-					c, account, false, upstreamRequestID, nil,
-					"OpenAI upstream stream idle timeout before model output", mappedModel, resp.Header,
-				)
-				// Only keepalive comments can have reached the client. Joining the
-				// first-output failover budget also bounds the replay to one account
-				// switch, so one stalled request cannot walk the whole pool and apply
-				// HandleStreamTimeout to every account it touches.
-				failoverErr.SafeToFailoverAfterWrite = true
-				return resultWithUsage(), failoverErr
 			}
 			// Grok: short cool + account failover when no client-visible bytes
 			// were committed yet (pre-commit). After output started we keep the

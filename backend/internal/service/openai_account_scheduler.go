@@ -2242,27 +2242,27 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerEndpointPass(
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	originalExcludedCount := len(excludedIDs)
 	if NormalizeOpenAICompatiblePlatform(platform) == PlatformOpenAI {
-		excludedIDs = s.withOpenAISessionTimeoutExclusions(ctx, groupID, sessionHash, requestedModel, excludedIDs)
+		excludedIDs = s.withOpenAISessionAccountExclusions(ctx, groupID, sessionHash, requestedModel, excludedIDs)
 	}
 	hadSessionExclusions := len(excludedIDs) > originalExcludedCount
 	selection, decision, err := s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
 	if err == nil || openAIProxyStreamQuarantineBypassed(ctx) {
-		return selection, decision, openAISessionTimeoutSelectionError(err, hadSessionExclusions)
+		return selection, decision, openAISessionExclusionSelectionError(err, hadSessionExclusions)
 	}
 	if !errors.Is(err, ErrNoAvailableAccounts) && !errors.Is(err, ErrNoAvailableCompactAccounts) {
 		return selection, decision, err
 	}
 	// The circuit only ever quarantines PlatformOpenAI accounts.
 	if NormalizeOpenAICompatiblePlatform(platform) != PlatformOpenAI {
-		return selection, decision, err
+		return selection, decision, openAISessionExclusionSelectionError(err, hadSessionExclusions)
 	}
 	blocked := s.getOpenAIProxyStreamCircuit().activeBlockCount(time.Now())
 	if blocked == 0 {
-		return selection, decision, openAISessionTimeoutSelectionError(err, hadSessionExclusions)
+		return selection, decision, openAISessionExclusionSelectionError(err, hadSessionExclusions)
 	}
 	s.logOpenAIProxyStreamQuarantineFailOpen(requestedModel, blocked)
 	selection, decision, err = s.selectAccountWithSchedulerBySize(withOpenAIProxyStreamQuarantineBypass(ctx), groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
-	return selection, decision, openAISessionTimeoutSelectionError(err, hadSessionExclusions)
+	return selection, decision, openAISessionExclusionSelectionError(err, hadSessionExclusions)
 }
 
 // selectAccountWithSchedulerBySize runs selectAccountWithSchedulerOnce once per

@@ -11,15 +11,15 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-var _ service.OpenAISessionTimeoutCache = (*gatewayCache)(nil)
+var _ service.OpenAISessionExclusionCache = (*gatewayCache)(nil)
 
-func buildOpenAISessionTimeoutKey(groupID int64, sessionHash, model string) string {
+func buildOpenAISessionExclusionKey(groupID int64, sessionHash, model string) string {
 	// No prompt, credential, raw session ID or unbounded model name in Redis keys.
 	digest := sha256.Sum256([]byte(sessionHash + "\x00" + model))
-	return fmt.Sprintf("openai_session_timeout:%d:%x", groupID, digest)
+	return fmt.Sprintf("openai_session_binding_exclusion:%d:%x", groupID, digest)
 }
 
-var recordOpenAISessionTimeoutScript = redis.NewScript(`
+var recordOpenAISessionExclusionScript = redis.NewScript(`
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
@@ -30,26 +30,26 @@ redis.call('PEXPIRE', KEYS[1], ARGV[2])
 return 1
 `)
 
-var getOpenAISessionTimeoutScript = redis.NewScript(`
+var getOpenAISessionExclusionScript = redis.NewScript(`
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 return redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. now, '+inf', 'LIMIT', 0, 128)
 `)
 
-func (c *gatewayCache) RecordOpenAISessionTimeout(ctx context.Context, groupID int64, sessionHash, model string, accountID int64, ttl time.Duration) error {
+func (c *gatewayCache) RecordOpenAISessionAccountExclusion(ctx context.Context, groupID int64, sessionHash, model string, accountID int64, ttl time.Duration) error {
 	if sessionHash == "" || model == "" || accountID <= 0 || ttl <= 0 {
 		return nil
 	}
 	// Keep this best-effort bookkeeping short even when the caller has more
 	// time. The clone shares the existing pool and must not be closed.
-	return recordOpenAISessionTimeoutScript.Run(ctx, c.rdb.WithTimeout(200*time.Millisecond), []string{buildOpenAISessionTimeoutKey(groupID, sessionHash, model)}, accountID, ttl.Milliseconds()).Err()
+	return recordOpenAISessionExclusionScript.Run(ctx, c.rdb.WithTimeout(200*time.Millisecond), []string{buildOpenAISessionExclusionKey(groupID, sessionHash, model)}, accountID, ttl.Milliseconds()).Err()
 }
 
-func (c *gatewayCache) GetOpenAISessionTimeoutAccounts(ctx context.Context, groupID int64, sessionHash, model string) ([]int64, error) {
+func (c *gatewayCache) GetOpenAISessionAccountExclusions(ctx context.Context, groupID int64, sessionHash, model string) ([]int64, error) {
 	if sessionHash == "" || model == "" {
 		return nil, nil
 	}
-	values, err := getOpenAISessionTimeoutScript.Run(ctx, c.rdb.WithTimeout(100*time.Millisecond), []string{buildOpenAISessionTimeoutKey(groupID, sessionHash, model)}).StringSlice()
+	values, err := getOpenAISessionExclusionScript.Run(ctx, c.rdb.WithTimeout(100*time.Millisecond), []string{buildOpenAISessionExclusionKey(groupID, sessionHash, model)}).StringSlice()
 	if err != nil {
 		return nil, err
 	}

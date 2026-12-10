@@ -12,7 +12,10 @@ import (
 	"go.uber.org/zap"
 )
 
-const openAISessionBindingInvalidatedReason = GatewayFailureReason("openai_session_binding_invalidated")
+const (
+	openAISessionBindingInvalidatedReason = GatewayFailureReason("openai_session_binding_invalidated")
+	openAISessionBindingExclusionTTL      = 10 * time.Minute
+)
 
 // Only the structured upstream rejection is evidence that this session's
 // binding was rejected. Other conflicts and text echoed from input retain
@@ -37,13 +40,13 @@ func (s *OpenAIGatewayService) RecordOpenAISessionBindingInvalidation(ctx contex
 		strings.TrimSpace(sessionHash) == "" || strings.TrimSpace(model) == "" {
 		return
 	}
-	cache, ok := s.cache.(OpenAISessionTimeoutCache)
+	cache, ok := s.cache.(OpenAISessionExclusionCache)
 	if !ok {
 		return
 	}
 	maintenanceCtx, cancel := openAIResponsesMaintenanceContext(ctx, 3*time.Second)
 	defer cancel()
-	if recordErr := cache.RecordOpenAISessionTimeout(maintenanceCtx, derefGroupID(groupID), sessionHash, model, account.ID, openAISessionTimeoutExclusionTTL); recordErr != nil {
+	if recordErr := cache.RecordOpenAISessionAccountExclusion(maintenanceCtx, derefGroupID(groupID), sessionHash, model, account.ID, openAISessionBindingExclusionTTL); recordErr != nil {
 		logger.L().Warn("openai.session_binding_exclusion_failed", zap.Int64("account_id", account.ID), zap.Error(recordErr))
 	}
 }

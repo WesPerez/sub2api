@@ -588,22 +588,22 @@ func TestLoadDefaultOpenAIFirstOutputTimeoutsDisabled(t *testing.T) {
 
 func TestLoadOpenAIFirstOutputTimeoutsFromEnv(t *testing.T) {
 	resetViperWithJWTSecret(t)
-	t.Setenv("GATEWAY_OPENAI_FIRST_OUTPUT_TIMEOUT_SECONDS", "90")
-	t.Setenv("GATEWAY_OPENAI_HIGH_EFFORT_FIRST_OUTPUT_TIMEOUT_SECONDS", "240")
-	t.Setenv("GATEWAY_OPENAI_RESPONSES_FIRST_OUTPUT_BUDGET_SECONDS", "120")
+	t.Setenv("GATEWAY_OPENAI_FIRST_OUTPUT_TIMEOUT_SECONDS", "20")
+	t.Setenv("GATEWAY_OPENAI_HIGH_EFFORT_FIRST_OUTPUT_TIMEOUT_SECONDS", "30")
+	t.Setenv("GATEWAY_OPENAI_RESPONSES_FIRST_OUTPUT_BUDGET_SECONDS", "105")
 
 	cfg, err := Load()
 	require.NoError(t, err)
-	require.Equal(t, 90, cfg.Gateway.OpenAIFirstOutputTimeoutSeconds)
-	require.Equal(t, 240, cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds)
-	require.Equal(t, 120, cfg.Gateway.OpenAIResponsesFirstOutputBudgetSeconds)
+	require.Equal(t, 20, cfg.Gateway.OpenAIFirstOutputTimeoutSeconds)
+	require.Equal(t, 30, cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds)
+	require.Equal(t, 105, cfg.Gateway.OpenAIResponsesFirstOutputBudgetSeconds)
 }
 
 func TestValidateOpenAIFirstOutputTimeoutMinimum(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	cfg, err := Load()
 	require.NoError(t, err)
-	cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 30
+	cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 20
 	require.NoError(t, cfg.Validate())
 }
 
@@ -2098,7 +2098,7 @@ func TestValidateConfigErrors(t *testing.T) {
 		},
 		{
 			name:    "gateway openai first output timeout below minimum",
-			mutate:  func(c *Config) { c.Gateway.OpenAIFirstOutputTimeoutSeconds = 29 },
+			mutate:  func(c *Config) { c.Gateway.OpenAIFirstOutputTimeoutSeconds = 19 },
 			wantErr: "gateway.openai_first_output_timeout_seconds",
 		},
 		{

@@ -96,7 +96,7 @@ HTTP Responses on OpenAI and multi-protocol API-key providers shares an absolute
 across account selection, queue waiting, same-account delays and upstream
 attempts. `gateway.openai_first_output_timeout_seconds` and the optional
 high-effort override limit one attempt; `gateway.openai_responses_first_output_budget_seconds`
-limits cumulative waiting before output. Deployment uses 60 / 60 / 120 seconds;
+limits cumulative waiting before output. The example deployment uses 20 / 30 / 105 seconds;
 all values are configurable and the shared budget defaults to disabled.
 
 The attempt clock includes response headers and slow HTTP error bodies.
@@ -104,8 +104,9 @@ Metadata/heartbeats do not reset it. A complete semantic event disarms the
 clock, so normal streams may run longer than 120 seconds. Before output, client
 cancellation closes the reader promptly; after output, existing usage draining
 continues. A timed-out attempt is closed before account failover and the
-existing one-timeout-switch limit remains. Fast errors retain existing retry
-counts and error classification. Shared-budget exhaustion returns the local
+the normal account-switch setting bounds timeout retries; no timeout-specific
+switch cap or cross-request timeout exclusion is applied. Fast errors retain
+existing retry counts and error classification. Shared-budget exhaustion returns the local
 504 first_output_timeout; it is not rewritten by upstream passthrough rules.
 No session, cache, turn or installation IDs are rotated.
 

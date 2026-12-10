@@ -83,7 +83,7 @@ func TestSessionBindingInvalidationExcludesOnlyRejectedSessionAndKeepsNewSticky(
 				{ID: 2290, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{group}},
 				{ID: 2265, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{group}, Priority: 10},
 			}
-			cache := &sessionTimeoutCacheStub{schedulerTestGatewayCache: &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:session": 2290}}}
+			cache := &sessionExclusionCacheStub{schedulerTestGatewayCache: &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:session": 2290}}}
 			svc := &OpenAIGatewayService{accountRepo: schedulerTestOpenAIAccountRepo{accounts: accounts}, cache: cache, cfg: &config.Config{}, concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{})}
 			if advanced {
 				svc.rateLimitService = newOpenAIAdvancedSchedulerRateLimitService("true")
@@ -93,10 +93,11 @@ func TestSessionBindingInvalidationExcludesOnlyRejectedSessionAndKeepsNewSticky(
 			cancel()
 			svc.RecordOpenAISessionBindingInvalidation(ctx, &group, "session", "gpt-6-astra", &accounts[0], failure)
 			require.NotNil(t, cache.recordCtx)
-			require.Empty(t, svc.withOpenAISessionTimeoutExclusions(context.Background(), &group, "other-session", "gpt-6-astra", nil))
-			require.Empty(t, svc.withOpenAISessionTimeoutExclusions(context.Background(), &group, "session", "other-model", nil))
+			require.NoError(t, cache.recordCtxErr, "the explicit binding rejection must survive a client disconnect")
+			require.Empty(t, svc.withOpenAISessionAccountExclusions(context.Background(), &group, "other-session", "gpt-6-astra", nil))
+			require.Empty(t, svc.withOpenAISessionAccountExclusions(context.Background(), &group, "session", "other-model", nil))
 			otherGroup := int64(12)
-			require.Empty(t, svc.withOpenAISessionTimeoutExclusions(context.Background(), &otherGroup, "session", "gpt-6-astra", nil))
+			require.Empty(t, svc.withOpenAISessionAccountExclusions(context.Background(), &otherGroup, "session", "gpt-6-astra", nil))
 			selection, _, err := svc.SelectAccountWithScheduler(context.Background(), &group, "", "session", "gpt-6-astra", nil, OpenAIUpstreamTransportAny, false)
 			require.NoError(t, err)
 			require.Equal(t, int64(2265), selection.Account.ID)
@@ -112,7 +113,7 @@ func TestSessionBindingInvalidationExcludesOnlyRejectedSessionAndKeepsNewSticky(
 }
 
 func TestOtherConflictsDoNotCreateSessionExclusion(t *testing.T) {
-	cache := &sessionTimeoutCacheStub{schedulerTestGatewayCache: &schedulerTestGatewayCache{}}
+	cache := &sessionExclusionCacheStub{schedulerTestGatewayCache: &schedulerTestGatewayCache{}}
 	svc := &OpenAIGatewayService{cache: cache}
 	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
 	body := []byte(`{"error":{"code":30014,"message":"another conflict"}}`)

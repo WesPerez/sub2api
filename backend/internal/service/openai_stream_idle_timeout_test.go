@@ -78,8 +78,53 @@ func TestRelayStallsIdleFailoverBoundary(t *testing.T) {
 				require.Contains(t, rec.Body.String(), "stream_timeout")
 			} else {
 				require.ErrorAs(t, err, &failover)
-				require.True(t, failover.SafeToFailoverAfterWrite, "idle failover must share the one-switch first-output budget")
+				require.True(t, failover.SafeToFailoverAfterWrite, "pre-output idle timeout remains safe for the normal account-switch policy")
+				require.True(t, failover.FirstOutputTimedOut)
+				require.True(t, failover.RequestScopedTransient)
+				require.False(t, failover.ShouldReportAccountScheduleFailure())
 				require.Empty(t, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestRelayStallsOpenAIStreamTimeoutPenaltyStartsOnlyAfterOutput(t *testing.T) {
+	for _, output := range []bool{false, true} {
+		name := "before_output"
+		if output {
+			name = "after_output"
+		}
+		t.Run(name, func(t *testing.T) {
+			repo := &errorPolicyRepoStub{}
+			settings := NewSettingService(&settingRepoStub{values: map[string]string{
+				SettingKeyStreamTimeoutSettings: `{"enabled":true,"action":"temp_unsched","temp_unsched_minutes":1,"threshold_count":1,"threshold_window_minutes":1}`,
+			}}, nil)
+			svc := &OpenAIGatewayService{
+				cfg:              &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize, StreamDataIntervalTimeout: 1}},
+				rateLimitService: &RateLimitService{accountRepo: repo, settingService: settings},
+			}
+			pr, pw := io.Pipe()
+			t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
+			go func() {
+				frame := "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n"
+				if output {
+					frame += "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"
+				}
+				_, _ = io.WriteString(pw, frame)
+			}()
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: pr}
+			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+			_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, account, time.Now(), "model", "model")
+			require.Error(t, err)
+			if output {
+				require.Equal(t, 1, repo.tempCalls, "a stream that started and then stalled retains configured timeout handling")
+			} else {
+				require.Zero(t, repo.tempCalls, "pre-output timeout must be retryable without a persisted account cooldown")
+				var failover *UpstreamFailoverError
+				require.ErrorAs(t, err, &failover)
 			}
 		})
 	}

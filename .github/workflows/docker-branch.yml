@@ -229,7 +229,7 @@ jobs:
         if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
           base="$(git rev-parse HEAD^)"
         fi
-        if git diff --name-only "$base" HEAD -- backend/internal/service backend/internal/handler backend/internal/server backend/internal/repository backend/scripts/test-responses-stream-regression.sh Dockerfile .dockerignore .github/workflows/docker-branch.yml | grep -E '(openai_(responses|first_output|compact|gateway|bootstrap)|openai_(automation|delegation)_bootstrap|proxy_repo|server/(routes/gateway|release_drain|http)|openai_endpoint_preference|responses-stream-regression|Dockerfile|dockerignore|docker-branch.yml)' >/dev/null; then
+        if git diff --name-only "$base" HEAD -- backend/internal/config backend/internal/service backend/internal/handler backend/internal/server backend/internal/repository backend/scripts/test-responses-stream-regression.sh Dockerfile .dockerignore .github/workflows/docker-branch.yml | grep -E '(internal/config/|openai_(responses|first_output|compact|gateway|bootstrap|session|ws_v2_passthrough)|gateway_cache_session|openai_(automation|delegation)_bootstrap|proxy_repo|server/(routes/gateway|release_drain|http)|openai_endpoint_preference|responses-stream-regression|Dockerfile|dockerignore|docker-branch.yml)' >/dev/null; then
           echo 'enabled=true' >> "$GITHUB_OUTPUT"
         else
           echo 'enabled=false' >> "$GITHUB_OUTPUT"
