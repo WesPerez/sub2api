@@ -38,8 +38,8 @@ node_modules/
 # Go build cache (will be built in container)
 backend/vendor/
 
-# Test files
-*_test.go
+# Go tests are needed by targeted hosted-build checks. Only the compiled binary
+# and resources leave the builder stage, so test sources stay out of runtime.
 **/*.test.js
 coverage/
 .nyc_output/
@@ -83,3 +83,4 @@ deploy/redis_data/
 .claude/
 issues/
 CLAUDE.md
+.ci-go-cache
