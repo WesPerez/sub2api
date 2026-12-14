@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+# Run inside the existing hosted image build so tests share its Go cache.
+# Cover SSE recovery, native timeout semantics, cancellation, and release drain.
+go test -tags unit ./internal/config ./internal/service ./internal/handler ./internal/repository ./internal/pkg/httputil ./internal/server/middleware ./internal/server/routes ./internal/server \
+  -run 'Test(ReleaseDrain|Load(DefaultOpenAIFirstOutput|OpenAIFirstOutput)|Validate(OpenAIFirstOutput|ConfigErrors)|OpenAIEndpointPreference|OpenAIManaged.*ModelNotFound|SanitizeOpenAICapacityShedErrorCodeForClient|NewOpenAIFirstOutputTimeoutError|OpenAI(FirstOutput|ForwardFirstOutput|NativeFirstOutput|NativeStream.*Keepalive|Compact.*Keepalive|AdjustedWrittenSize|ResponseFlush_Keepalive|Forward.*ConnectionReset|UpstreamConnectionReset|StreamReadErrorMarksConnectionReset|NativeTimeoutPolicyAppliesBeforeAndAfterOutput|GatewayHandlerResponses_Failover)|RelayStalls(OpenAINativeTimeoutPolicyAppliesBeforeAndAfterOutput|Idle)|BodyReadTimeout|Responses(FirstOutputTimeoutStopsAfterOneSwitchWithoutSessionExclusion|FirstOutputRetryStops|FirstOutputTimeoutSwitches|TimeoutRetry|ConfirmedTimeoutDoesNotCreateSessionExclusion|SessionBindingExclusion|LocalTimeout|AttemptTimeout|FailoverExhausted)|Session(Binding|Exclusion)|OtherConflictsDoNotCreateSessionExclusion|PassthroughLifecycle_(FirstOutputTimeout|ResponseCreatedTimeout|SecondTurnTimeout)|StartOpenAICompactSSEKeepalive|WriteOpenAICompactSSEBridge|StopOpenAICompactSSEKeepalive|NormalizeCodex(Automation|Delegation)|CombinedCodexBootstrap|ParseOpenAIResponsesIngressFields|.*FailoverExhaustion.*RetryAfter|ProxyUpdate|EnqueueProxyAccountChanges|GatewayRoutes(OpenAIResponses|ResponsesSubpath))' \
+  -count=1 -timeout=180s
