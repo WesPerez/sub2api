@@ -27,6 +27,15 @@ type geminiOpenAIForwardOptions struct {
 	clientToolMapping  apicompat.ResponsesClientToolMapping
 	storeResponseState bool
 	resolvedInputItems []json.RawMessage
+	thinkingScope      apicompat.AnthropicThinkingScope
+}
+
+func geminiResponsesThinkingScope(account *Account, originalModel, mappedModel string) apicompat.AnthropicThinkingScope {
+	prefix := "gemini-v1beta:"
+	if account != nil && account.IsVertexServiceAccount() {
+		prefix = "gemini-vertex:"
+	}
+	return apicompat.NewAnthropicThinkingScope(originalModel, prefix+mappedModel)
 }
 
 // ForwardAsResponses serves OpenAI Responses API clients through Gemini native
@@ -83,8 +92,15 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 
 	originalModel := responsesReq.Model
 	clientStream := responsesReq.Stream
+	mappedModel := originalModel
+	if account != nil && (account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount) {
+		mappedModel = account.GetMappedModel(originalModel)
+	}
+	thinkingScope := geminiResponsesThinkingScope(account, originalModel, mappedModel)
 
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
+	// Gemini's adapter needs to keep tool results whose calls lived behind a
+	// provider-owned previous_response_id removed by Router.
+	anthropicReq, err := apicompat.ResponsesToGeminiMessagesRequestWithScope(&responsesReq, thinkingScope)
 	if err != nil {
 		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
 	}
@@ -106,6 +122,7 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 		clientToolMapping:  clientToolMapping,
 		storeResponseState: shouldStore,
 		resolvedInputItems: resolvedInputItems,
+		thinkingScope:      thinkingScope,
 	})
 }
 
@@ -115,7 +132,17 @@ func geminiResponseToResponses(
 	rawData []byte,
 	usageOverride *ClaudeUsage,
 ) (*apicompat.ResponsesResponse, *ClaudeUsage, error) {
-	claudeRespMap, usage := convertGeminiToClaudeMessage(geminiResp, originalModel, rawData, true)
+	return geminiResponseToResponsesWithScope(geminiResp, originalModel, rawData, usageOverride, apicompat.AnthropicThinkingScope{})
+}
+
+func geminiResponseToResponsesWithScope(
+	geminiResp map[string]any,
+	originalModel string,
+	rawData []byte,
+	usageOverride *ClaudeUsage,
+	scope apicompat.AnthropicThinkingScope,
+) (*apicompat.ResponsesResponse, *ClaudeUsage, error) {
+	claudeRespMap, usage := convertGeminiToClaudeMessageWithOptions(geminiResp, originalModel, rawData, true, scope.OriginModel != "")
 	if usageOverride != nil && (usageOverride.InputTokens > 0 || usageOverride.OutputTokens > 0 || usageOverride.CacheReadInputTokens > 0) {
 		usage = usageOverride
 		if usageMap, ok := claudeRespMap["usage"].(map[string]any); ok {
@@ -135,7 +162,7 @@ func geminiResponseToResponses(
 	if err := json.Unmarshal(claudeBytes, &anthropicResp); err != nil {
 		return nil, nil, err
 	}
-	responsesResp := apicompat.AnthropicToResponsesResponse(&anthropicResp)
+	responsesResp := scope.Response(&anthropicResp)
 
 	if groundingInfo := extractGeminiGroundingMetadata(geminiResp); groundingInfo != nil {
 		var fullText strings.Builder

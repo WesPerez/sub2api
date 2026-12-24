@@ -21,6 +21,16 @@ import (
 	"go.uber.org/zap"
 )
 
+// Only native Messages bridges can round-trip signed thinking. For strict
+// non-adaptive upstreams keep the existing no-thinking behavior at low effort.
+func responsesToNativeMessages(req *apicompat.ResponsesRequest, originalModel string) (*apicompat.AnthropicRequest, error) {
+	if ShouldPreFilterThinkingBlocks(req.Model) && !isClaude55SignedThinkingModel(req.Model) &&
+		(req.Reasoning == nil || req.Reasoning.Effort == "" || req.Reasoning.Effort == "low") {
+		return apicompat.ResponsesToAnthropicRequest(req)
+	}
+	return apicompat.NewAnthropicThinkingScope(originalModel, req.Model).Request(req)
+}
+
 // ForwardAsResponses accepts an OpenAI Responses API request body, converts it
 // to Anthropic Messages format, forwards to the Anthropic upstream, and converts
 // the response back to Responses format. This enables OpenAI Responses API
@@ -84,11 +94,9 @@ func (s *GatewayService) ForwardAsResponses(
 		return nil, err
 	}
 	responsesReq.Model = mappedModel
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
+	anthropicReq, err := responsesToNativeMessages(&responsesReq, originalModel)
 	if err != nil {
-		if isClaude55SignedThinkingModel(mappedModel) {
-			writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		}
+		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
 	}
 
@@ -643,7 +651,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	if isClaude55SignedThinkingModel(mappedModel) {
 		finalResp.Model = mappedModel
 	}
-	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
+	responsesResp := apicompat.NewAnthropicThinkingScope(originalModel, mappedModel).Response(finalResp)
 	responsesResp.Model = originalModel // Use original model name
 
 	if s.responseHeaderFilter != nil {
@@ -704,9 +712,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.WriteHeader(http.StatusOK)
 
-	state := apicompat.NewAnthropicEventToResponsesState()
-	state.Model = originalModel
-	state.PreserveThinkingSignatures = isClaude55SignedThinkingModel(mappedModel)
+	state := apicompat.NewAnthropicThinkingScope(originalModel, mappedModel).StreamState()
 	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
 	var usage ClaudeUsage

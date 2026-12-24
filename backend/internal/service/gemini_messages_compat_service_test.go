@@ -19,6 +19,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBuildGeminiGenerateContentRejectsEmptyConvertedHistory(t *testing.T) {
+	_, err := buildGeminiGenerateContent([]byte(`{"model":"gemini-4-neon","messages":[]}`), "gemini-4-neon", false, nil)
+	require.EqualError(t, err, "no Gemini-compatible conversation contents after conversion")
+}
+
 type geminiCompatHTTPUpstreamStub struct {
 	response *http.Response
 	err      error
@@ -116,6 +121,33 @@ func TestGeminiForwardAsChatCompletions_OAuthRoutesToGeminiAndReturnsChatFormat(
 	require.Equal(t, float64(7), usage["prompt_tokens"])
 	require.Equal(t, float64(3), usage["completion_tokens"])
 	require.Equal(t, float64(10), usage["total_tokens"])
+}
+
+func TestGeminiAPIKeyUserAgent(t *testing.T) {
+	cfg := &config.Config{}
+	gateway := &GeminiMessagesCompatService{cfg: cfg}
+	admin := &AccountTestService{cfg: cfg}
+	for _, ua := range []string{"  client/1.0  ", "  ", ""} {
+		account := &Account{Type: AccountTypeAPIKey, Platform: PlatformGemini, Credentials: map[string]any{"api_key": "test-key"}}
+		if ua != "" {
+			account.Credentials["user_agent"] = ua
+		}
+		ctx := context.Background()
+		build, _ := gateway.buildGeminiChatCompletionsUpstreamRequestFunc(account, "gemini-4-neon", []byte("{}"), true, true)
+		forward, _, err := build(ctx)
+		require.NoError(t, err)
+		probe, err := admin.buildGeminiAPIKeyRequest(ctx, account, "gemini-4-neon", nil)
+		require.NoError(t, err)
+		models, err := admin.buildGeminiUpstreamModelsRequest(ctx, account)
+		require.NoError(t, err)
+		for _, req := range []*http.Request{forward, probe, models} {
+			require.Equal(t, "test-key", req.Header.Get("x-goog-api-key"))
+			require.Equal(t, strings.TrimSpace(ua), req.UserAgent())
+			if strings.TrimSpace(ua) == "" {
+				require.Empty(t, req.Header.Values("User-Agent"))
+			}
+		}
+	}
 }
 
 func TestGeminiForwardAsChatCompletions_StreamsOpenAIChunksFromGeminiSSE(t *testing.T) {
@@ -1655,4 +1687,94 @@ func parseAnthropicContentBlockEvents(t *testing.T, raw string) []anthropicConte
 		})
 	}
 	return events
+}
+
+func TestGeminiRequestOrderedMarshaling_PlacesMetadataBeforeContents(t *testing.T) {
+	claudeReq := map[string]any{
+		"model":      "gemini-4-neon",
+		"max_tokens": 1024,
+		"system":     "You are a helpful coding assistant.",
+		"tools": []any{
+			map[string]any{
+				"name":        "exec_command",
+				"description": "run shell command",
+				"input_schema": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"cmd": map[string]any{"type": "string"},
+					},
+				},
+			},
+			map[string]any{
+				"type": "web_search_20250305",
+				"name": "web_search",
+			},
+		},
+		"messages": []any{
+			map[string]any{
+				"role":    "user",
+				"content": "echo hi; echo /etc/passwd",
+			},
+			map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{
+						"type":  "tool_use",
+						"id":    "call_1",
+						"name":  "exec_command",
+						"input": map[string]any{"cmd": "ls"},
+					},
+				},
+			},
+		},
+	}
+	claudeBytes, err := json.Marshal(claudeReq)
+	require.NoError(t, err)
+
+	assertOrder := func(t *testing.T, label string, raw []byte) {
+		t.Helper()
+		s := string(raw)
+		idxSys := strings.Index(s, `"systemInstruction":`)
+		idxTools := strings.Index(s, `"tools":`)
+		idxGenCfg := strings.Index(s, `"generationConfig":`)
+		idxContents := strings.Index(s, `"contents":`)
+		require.NotEqual(t, -1, idxSys, "%s: missing systemInstruction", label)
+		require.NotEqual(t, -1, idxTools, "%s: missing tools", label)
+		require.NotEqual(t, -1, idxGenCfg, "%s: missing generationConfig", label)
+		require.NotEqual(t, -1, idxContents, "%s: missing contents", label)
+		require.Less(t, idxSys, idxTools, "%s: systemInstruction should precede tools", label)
+		require.Less(t, idxTools, idxGenCfg, "%s: tools should precede generationConfig", label)
+		require.Less(t, idxGenCfg, idxContents, "%s: generationConfig should precede contents", label)
+	}
+
+	built, err := buildGeminiGenerateContent(claudeBytes, "gemini-4-neon", false, nil)
+	require.NoError(t, err)
+	assertOrder(t, "buildGeminiGenerateContent", built)
+
+	withSig := ensureGeminiFunctionCallThoughtSignatures(built)
+	assertOrder(t, "ensureGeminiFunctionCallThoughtSignatures", withSig)
+	require.Contains(t, string(withSig), geminiDummyThoughtSignature)
+
+	normalized := normalizeGeminiRequestForAIStudio(withSig)
+	assertOrder(t, "normalizeGeminiRequestForAIStudio", normalized)
+	require.Contains(t, string(normalized), `"google_search"`)
+
+	cleaned := CleanGeminiNativeThoughtSignatures(normalized)
+	assertOrder(t, "CleanGeminiNativeThoughtSignatures", cleaned)
+}
+
+func TestMarshalGeminiRequestOrdered_AppendsUnknownKeysSorted(t *testing.T) {
+	raw, err := marshalGeminiRequestOrdered(map[string]any{
+		"zExtra":            1,
+		"contents":          []any{map[string]any{"role": "user"}},
+		"aExtra":            2,
+		"systemInstruction": map[string]any{"parts": []any{map[string]any{"text": "sys"}}},
+	})
+	require.NoError(t, err)
+	s := string(raw)
+	idxSys := strings.Index(s, `"systemInstruction":`)
+	idxContents := strings.Index(s, `"contents":`)
+	idxA := strings.Index(s, `"aExtra":`)
+	idxZ := strings.Index(s, `"zExtra":`)
+	require.True(t, idxSys >= 0 && idxSys < idxContents && idxContents < idxA && idxA < idxZ, "unexpected key order: %s", s)
 }

@@ -73,3 +73,32 @@ func TestEnsureMaxTokensAboveThinkingBudgetIgnoresNonEnabledThinking(t *testing.
 	ensureMaxTokensAboveThinkingBudget(noThinking)
 	require.Equal(t, 100, noThinking.MaxTokens)
 }
+
+func TestGeminiTextResponsesBudget(t *testing.T) {
+	for _, model := range []string{"gemini-4-neon", "models/gemini-4-neon", "gemini-4-neon-cc-format"} {
+		for _, effort := range []string{"", "low", "medium", "high", "xhigh"} {
+			t.Run(model+"/"+effort, func(t *testing.T) {
+				req := &ResponsesRequest{Model: model, Input: json.RawMessage(`"hi"`), Reasoning: &ResponsesReasoning{Effort: effort}}
+				out, err := ResponsesToAnthropicRequest(req)
+				require.NoError(t, err)
+				require.Equal(t, 65536, out.MaxTokens)
+				if effort == "" || effort == "low" {
+					require.Nil(t, out.Thinking)
+				} else {
+					require.Equal(t, map[string]string{"medium": "medium", "high": "high", "xhigh": "max"}[effort], out.OutputConfig.Effort)
+					require.Equal(t, map[string]int{"medium": 4096, "high": 10240, "xhigh": 32768}[effort], out.Thinking.BudgetTokens)
+				}
+				limit := 48000
+				req.MaxOutputTokens = &limit
+				out, err = ResponsesToAnthropicRequest(req)
+				require.NoError(t, err)
+				require.Equal(t, limit, out.MaxTokens)
+			})
+		}
+	}
+	for _, model := range []string{"gemini-4-neon-image", "gemini-4-carbon", "gemini-3.1-pro", "claude-opus-4-6"} {
+		out, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: model, Input: json.RawMessage(`"hi"`)})
+		require.NoError(t, err)
+		require.Equal(t, 8192, out.MaxTokens)
+	}
+}

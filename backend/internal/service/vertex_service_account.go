@@ -383,7 +383,7 @@ func setVertexGeminiAuth(ctx context.Context, req *http.Request, account *Accoun
 		if apiKey == "" {
 			return errors.New("vertex api_key not configured")
 		}
-		req.Header.Set("x-goog-api-key", apiKey)
+		setGeminiAPIKeyHeaders(req, apiKey, account.geminiUserAgent())
 		return nil
 	}
 	if tokenProvider == nil {

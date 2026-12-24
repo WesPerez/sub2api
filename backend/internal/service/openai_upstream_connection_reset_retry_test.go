@@ -234,7 +234,12 @@ func TestOpenAIForwardDoesNotRetryConnectionResetOnTimeoutOrCancel(t *testing.T)
 			_, err := svc.Forward(c.Request.Context(), c, newOpenAIResetRetryAccount(), body)
 
 			require.Error(t, err)
-			require.Len(t, upstream.requests, 1, "timeout/cancel must not be replayed")
+			if tc.ctx != nil && tc.ctx.Err() != nil {
+				require.ErrorIs(t, err, context.Canceled)
+				require.Empty(t, upstream.requests, "a request canceled before admission must not be sent")
+			} else {
+				require.Len(t, upstream.requests, 1, "timeout must not be replayed")
+			}
 		})
 	}
 }

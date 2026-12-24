@@ -4,6 +4,12 @@ package gemini
 
 import "strings"
 
+// IsNeon recognizes the native model and its Messages wire alias.
+func IsNeon(model string) bool {
+	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
+	return name == "gemini-4-neon" || name == "gemini-4-neon-cc-format"
+}
+
 type Model struct {
 	Name                       string   `json:"name"`
 	DisplayName                string   `json:"displayName,omitempty"`

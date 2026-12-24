@@ -223,3 +223,52 @@ func TestConvertGeminiToClaudeMessageOmitsThoughtParts(t *testing.T) {
 	require.Equal(t, "get_weather", toolUse["name"])
 	require.Equal(t, "tool_use", got["stop_reason"])
 }
+
+func TestGeminiSafetyFinishReasonsMapToRefusalAndContentFilter(t *testing.T) {
+	for _, reason := range []string{
+		"SAFETY",
+		"PROHIBITED_CONTENT",
+		"SPII",
+		"BLOCKLIST",
+		"IMAGE_SAFETY",
+		"RECITATION",
+		"IMAGE_PROHIBITED_CONTENT",
+		"IMAGE_RECITATION",
+	} {
+		require.Equal(t, "refusal", mapGeminiFinishReasonToClaudeStopReason(reason), "finishReason=%s", reason)
+	}
+
+	rawData := []byte(`{"candidates":[{"content":{"role":"model","parts":[` +
+		`{"text":"planning","thought":true},` +
+		`{"text":"partial summary"}` +
+		`]},"finishReason":"PROHIBITED_CONTENT","index":0}],` +
+		`"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":5,"thoughtsTokenCount":12,"totalTokenCount":67}}`)
+	var geminiResp map[string]any
+	require.NoError(t, json.Unmarshal(rawData, &geminiResp))
+
+	claudeResp, _ := convertGeminiToClaudeMessage(geminiResp, "gemini-4-neon", rawData, false)
+	require.Equal(t, "refusal", claudeResp["stop_reason"])
+
+	responsesResp, _, err := geminiResponseToResponses(geminiResp, "gemini-4-neon", rawData, nil)
+	require.NoError(t, err)
+	require.Equal(t, "incomplete", responsesResp.Status)
+	require.NotNil(t, responsesResp.IncompleteDetails)
+	require.Equal(t, "content_filter", responsesResp.IncompleteDetails.Reason)
+
+	chatResp, _, err := geminiResponseToChatCompletions(geminiResp, "gemini-4-neon", rawData, nil)
+	require.NoError(t, err)
+	require.Len(t, chatResp.Choices, 1)
+	require.Equal(t, "content_filter", chatResp.Choices[0].FinishReason)
+
+	// Safety refusal must take precedence over sawToolUse, matching antigravity.
+	toolSafetyResp := map[string]any{
+		"candidates": []any{map[string]any{
+			"content":      map[string]any{"parts": []any{map[string]any{"functionCall": map[string]any{"name": "exec", "args": map[string]any{}}}}},
+			"finishReason": "SAFETY",
+		}},
+	}
+	toolRaw, err := json.Marshal(toolSafetyResp)
+	require.NoError(t, err)
+	claudeToolResp, _ := convertGeminiToClaudeMessage(toolSafetyResp, "gemini-4-neon", toolRaw, false)
+	require.Equal(t, "refusal", claudeToolResp["stop_reason"])
+}

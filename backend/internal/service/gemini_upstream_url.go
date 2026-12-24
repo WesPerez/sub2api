@@ -3,8 +3,21 @@ package service
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 )
+
+func (a *Account) geminiUserAgent() string {
+	return strings.TrimSpace(a.GetCredential("user_agent"))
+}
+
+// Keep the transport default when the selected account has no User-Agent.
+func setGeminiAPIKeyHeaders(req *http.Request, apiKey, userAgent string) {
+	req.Header.Set("x-goog-api-key", apiKey)
+	if userAgent != "" {
+		req.Header.Set("User-Agent", userAgent)
+	}
+}
 
 // geminiAIStudioActions 是允许出现在上游 URL 里的 action 集合，与 ForwardNative
 // 的入站校验保持一致，同时避免 compat 侧把可变字符串直接拼进 path。

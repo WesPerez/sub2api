@@ -22,6 +22,22 @@ import (
 
 const defaultGeminiBatchRequeueAfter = 30 * time.Second
 
+// The shared batch client has no account state. Carry only the optional
+// User-Agent for this operation, including upload, polling and file cleanup.
+type geminiBatchUserAgentKey struct{}
+
+func geminiBatchCredentials(ctx context.Context, account *Account) (context.Context, string) {
+	if ua := account.geminiUserAgent(); ua != "" {
+		ctx = context.WithValue(ctx, geminiBatchUserAgentKey{}, ua)
+	}
+	return ctx, batchImageProviderAPIKey(account)
+}
+
+func setGeminiBatchHeaders(req *http.Request, apiKey string) {
+	ua, _ := req.Context().Value(geminiBatchUserAgentKey{}).(string)
+	setGeminiAPIKeyHeaders(req, apiKey, ua)
+}
+
 type GeminiBatchClient interface {
 	UploadJSONL(ctx context.Context, apiKey string, displayName string, r io.Reader) (*GeminiUploadedFile, error)
 	CreateBatch(ctx context.Context, apiKey string, model string, fileName string, displayName string) (*GeminiBatchJob, error)
@@ -91,7 +107,7 @@ func (p *GeminiAPIBatchImageProvider) Submit(ctx context.Context, job *BatchImag
 	if account == nil || account.Platform != PlatformGemini || account.Type != AccountTypeAPIKey {
 		return nil, ErrBatchImageProviderUnsupportedAccount
 	}
-	apiKey := batchImageProviderAPIKey(account)
+	ctx, apiKey := geminiBatchCredentials(ctx, account)
 	if apiKey == "" {
 		return nil, ErrBatchImageProviderMissingAPIKey
 	}
@@ -139,7 +155,7 @@ func (p *GeminiAPIBatchImageProvider) Get(ctx context.Context, job *BatchImageJo
 	if account == nil || account.Platform != PlatformGemini || account.Type != AccountTypeAPIKey {
 		return nil, ErrBatchImageProviderUnsupportedAccount
 	}
-	apiKey := batchImageProviderAPIKey(account)
+	ctx, apiKey := geminiBatchCredentials(ctx, account)
 	if apiKey == "" {
 		return nil, ErrBatchImageProviderMissingAPIKey
 	}
@@ -177,7 +193,7 @@ func (p *GeminiAPIBatchImageProvider) Cancel(ctx context.Context, job *BatchImag
 	if account == nil || account.Platform != PlatformGemini || account.Type != AccountTypeAPIKey {
 		return ErrBatchImageProviderUnsupportedAccount
 	}
-	apiKey := batchImageProviderAPIKey(account)
+	ctx, apiKey := geminiBatchCredentials(ctx, account)
 	if apiKey == "" {
 		return ErrBatchImageProviderMissingAPIKey
 	}
@@ -192,7 +208,7 @@ func (p *GeminiAPIBatchImageProvider) OpenResult(ctx context.Context, job *Batch
 	if account == nil || account.Platform != PlatformGemini || account.Type != AccountTypeAPIKey {
 		return nil, "", ErrBatchImageProviderUnsupportedAccount
 	}
-	apiKey := batchImageProviderAPIKey(account)
+	ctx, apiKey := geminiBatchCredentials(ctx, account)
 	if apiKey == "" {
 		return nil, "", ErrBatchImageProviderMissingAPIKey
 	}
@@ -208,7 +224,7 @@ func (p *GeminiAPIBatchImageProvider) Cleanup(ctx context.Context, job *BatchIma
 	if account == nil || account.Platform != PlatformGemini || account.Type != AccountTypeAPIKey {
 		return ErrBatchImageProviderUnsupportedAccount
 	}
-	apiKey := batchImageProviderAPIKey(account)
+	ctx, apiKey := geminiBatchCredentials(ctx, account)
 	if apiKey == "" {
 		return ErrBatchImageProviderMissingAPIKey
 	}
@@ -590,7 +606,7 @@ func (c *GeminiBatchHTTPClient) DownloadFile(ctx context.Context, apiKey string,
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("x-goog-api-key", apiKey)
+	setGeminiBatchHeaders(req, apiKey)
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return nil, "", err
@@ -658,7 +674,7 @@ func (c *GeminiBatchHTTPClient) newRequest(ctx context.Context, method, path, ap
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("x-goog-api-key", apiKey)
+	setGeminiBatchHeaders(req, apiKey)
 	return req, nil
 }
 

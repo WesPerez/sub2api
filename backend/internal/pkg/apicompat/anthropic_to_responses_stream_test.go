@@ -512,3 +512,74 @@ func TestAnthropicEventToResponses_AppendTextAnnotationsAfterTextBlockStop(t *te
 		t.Fatalf("completed output annotations = %+v, want https://go.dev/", anns)
 	}
 }
+
+func TestAnthropicToResponsesStream_RefusalMapsToIncompleteContentFilter(t *testing.T) {
+	state := NewAnthropicEventToResponsesState("gemini-4-neon")
+	var events []ResponsesStreamEvent
+	feed := func(evt *AnthropicStreamEvent) {
+		events = append(events, AnthropicEventToResponsesEvents(evt, state)...)
+	}
+
+	feed(&AnthropicStreamEvent{
+		Type: "message_start",
+		Message: &AnthropicResponse{
+			ID:    "msg_refusal_1",
+			Model: "gemini-4-neon",
+			Usage: AnthropicUsage{InputTokens: 100},
+		},
+	})
+	idx := 0
+	feed(&AnthropicStreamEvent{Type: "content_block_start", Index: &idx, ContentBlock: &AnthropicContentBlock{Type: "text"}})
+	feed(&AnthropicStreamEvent{Type: "content_block_delta", Index: &idx, Delta: &AnthropicDelta{Type: "text_delta", Text: "Running probe..."}})
+	feed(&AnthropicStreamEvent{Type: "content_block_stop", Index: &idx})
+	feed(&AnthropicStreamEvent{
+		Type:  "message_delta",
+		Delta: &AnthropicDelta{StopReason: "refusal"},
+		Usage: &AnthropicUsage{OutputTokens: 25},
+	})
+	feed(&AnthropicStreamEvent{Type: "message_stop"})
+
+	var terminal *ResponsesStreamEvent
+	for i := range events {
+		if events[i].Type == "response.incomplete" || events[i].Type == "response.completed" {
+			terminal = &events[i]
+		}
+	}
+	if terminal == nil || terminal.Response == nil {
+		t.Fatalf("terminal event not emitted")
+	}
+	if terminal.Type != "response.incomplete" {
+		t.Fatalf("terminal type = %q, want response.incomplete", terminal.Type)
+	}
+	if terminal.Response.Status != "incomplete" {
+		t.Fatalf("response.status = %q, want incomplete", terminal.Response.Status)
+	}
+	if terminal.Response.IncompleteDetails == nil || terminal.Response.IncompleteDetails.Reason != "content_filter" {
+		t.Fatalf("incomplete_details = %+v, want content_filter", terminal.Response.IncompleteDetails)
+	}
+	if len(terminal.Response.Output) != 1 || len(terminal.Response.Output[0].Content) != 1 || terminal.Response.Output[0].Content[0].Text != "Running probe..." {
+		t.Fatalf("expected partial text preserved in incomplete output, got %+v", terminal.Response.Output)
+	}
+}
+
+func TestAnthropicToResponsesNonStream_RefusalMapsToIncompleteContentFilter(t *testing.T) {
+	resp := &AnthropicResponse{
+		ID:         "msg_refusal_nonstream",
+		Model:      "gemini-4-neon",
+		StopReason: AnthropicStopReasonPtr("refusal"),
+		Content: []AnthropicContentBlock{
+			{Type: "text", Text: "Partial progress"},
+		},
+		Usage: AnthropicUsage{InputTokens: 40, OutputTokens: 12},
+	}
+	out := AnthropicToResponsesResponse(resp, "gemini-4-neon")
+	if out.Status != "incomplete" {
+		t.Fatalf("status = %q, want incomplete", out.Status)
+	}
+	if out.IncompleteDetails == nil || out.IncompleteDetails.Reason != "content_filter" {
+		t.Fatalf("incomplete_details = %+v, want content_filter", out.IncompleteDetails)
+	}
+	if len(out.Output) != 1 || len(out.Output[0].Content) != 1 || out.Output[0].Content[0].Text != "Partial progress" {
+		t.Fatalf("unexpected output: %+v", out.Output)
+	}
+}

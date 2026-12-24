@@ -44,6 +44,12 @@ func TestApplyGeminiCompatThinkingConfig(t *testing.T) {
 		{name: "no thinking params streams thoughts only", model: "gemini-3.7-flash", claudeBody: `{}`, includeThoughts: true, wantThoughts: true},
 		{name: "unknown effort ignored", model: "gemini-3.7-flash", claudeBody: `{"output_config":{"effort":"turbo"}}`, wantNoConfig: true},
 		{name: "level with thoughts", model: "gemini-3.8-flash", claudeBody: `{"output_config":{"effort":"high"}}`, includeThoughts: true, wantLevel: "high", wantThoughts: true},
+		{name: "gemini-4-neon low", model: "gemini-4-neon", claudeBody: `{"output_config":{"effort":"low"}}`, wantLevel: "low"},
+		{name: "models/gemini-4-neon medium", model: "models/gemini-4-neon", claudeBody: `{"output_config":{"effort":"medium"}}`, wantLevel: "medium"},
+		{name: "gemini-4-neon high", model: "gemini-4-neon", claudeBody: `{"output_config":{"effort":"high"}}`, wantLevel: "high"},
+		{name: "gemini-4-neon max", model: "gemini-4-neon", claudeBody: `{"output_config":{"effort":"max"}}`, wantLevel: "XHIGH"},
+		{name: "gemini-4-neon xhigh", model: "gemini-4-neon", claudeBody: `{"output_config":{"effort":"xhigh"}}`, wantLevel: "XHIGH"},
+		{name: "gemini-4-carbon max", model: "gemini-4-carbon", claudeBody: `{"output_config":{"effort":"max"}}`, wantLevel: "high"},
 		{name: "carbon low", model: "gemini-4-carbon", claudeBody: `{"output_config":{"effort":"low"}}`, wantLevel: "low"},
 		{name: "carbon medium", model: "models/gemini-4-carbon", claudeBody: `{"output_config":{"effort":"medium"}}`, wantLevel: "medium"},
 		{name: "carbon high", model: "gemini-4-carbon", claudeBody: `{"output_config":{"effort":"high"}}`, wantLevel: "high"},
@@ -370,4 +376,29 @@ func TestGeminiMessagesForward_SignatureRetryKeepsClientThinkingParams(t *testin
 		require.True(t, cfg.Get("includeThoughts").Bool(), "request %d: %s", i, cfg.Raw)
 	}
 	require.Equal(t, "low", optionalStringValue(result.ReasoningEffort))
+}
+
+func TestGeminiTextResponsesBridge(t *testing.T) {
+	for effort, level := range map[string]string{"low": "low", "medium": "medium", "high": "high", "xhigh": "XHIGH"} {
+		t.Run(effort, func(t *testing.T) {
+			up := &gemini5MDFixUpstreamStub{respond: func(_ int, req *http.Request, body []byte) *http.Response {
+				require.Contains(t, req.URL.Path, "gemini-4-neon:streamGenerateContent")
+				cfg := gjson.GetBytes(body, "generationConfig")
+				require.Equal(t, int64(65536), cfg.Get("maxOutputTokens").Int())
+				require.Equal(t, level, cfg.Get("thinkingConfig.thinkingLevel").String())
+				require.False(t, cfg.Get("thinkingConfig.thinkingBudget").Exists())
+				payload := `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":100,"thoughtsTokenCount":12001}}` + "\n\n"
+				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(payload))}
+			}}
+			body := []byte(`{"model":"gemini-4-neon","input":"write","reasoning":{"effort":"` + effort + `"},"stream":true,"store":false}`)
+			svc := newGemini5MDTestService(up, &geminiResponsesStateMemoryCache{})
+			c, rec := newAntigravityCompatContext(http.MethodPost, "/v1/responses", body)
+			res, err := svc.ForwardAsResponses(context.Background(), c, newGemini5MDTestAccount(), body)
+			require.NoError(t, err)
+			require.Len(t, up.capturedBody, 1)
+			require.Equal(t, effort, optionalStringValue(res.ReasoningEffort))
+			require.Equal(t, 12101, res.Usage.OutputTokens)
+			require.Contains(t, rec.Body.String(), "event: response.completed")
+		})
+	}
 }

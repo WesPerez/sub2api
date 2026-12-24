@@ -34,7 +34,15 @@ func CleanGeminiNativeThoughtSignatures(body []byte) []byte {
 	replaced := replaceThoughtSignaturesRecursive(data)
 
 	// 重新序列化
-	result, err := json.Marshal(replaced)
+	var (
+		result []byte
+		err    error
+	)
+	if payload, ok := replaced.(map[string]any); ok {
+		result, err = marshalGeminiRequestOrdered(payload)
+	} else {
+		result, err = json.Marshal(replaced)
+	}
 	if err != nil {
 		// 如果序列化失败，返回原始 body
 		return body

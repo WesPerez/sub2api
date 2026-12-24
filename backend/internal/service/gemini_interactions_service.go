@@ -131,7 +131,7 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 				return nil, "", err
 			}
 			upstreamReq.Header.Set("Content-Type", "application/json")
-			upstreamReq.Header.Set("x-goog-api-key", apiKey)
+			setGeminiAPIKeyHeaders(upstreamReq, apiKey, account.geminiUserAgent())
 			return upstreamReq, "x-request-id", nil
 		}
 		requestIDHeader = "x-request-id"
