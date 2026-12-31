@@ -900,6 +900,30 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 	return nil
 }
 
+// 手动测试沿用网关的 Codex 客户端和生效版本。账号覆写可保留合法的 Codex
+// 客户端，但不能让测试退回 Go 默认 UA 或其他客户端。标准 API 仅设置 UA。
+func applyOpenAIAccountTestHeaders(c *gin.Context, req *http.Request, account *Account) {
+	codexHeaders := req.Header.Get("Originator") != ""
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	if !account.IsOpenAI() || c.GetBool(accountTestBackgroundKey) {
+		return
+	}
+
+	ua := req.UserAgent()
+	if openai.CodexUserAgentVersion(ua) == "" {
+		ua = ""
+	}
+	identity := resolveCodexOutboundIdentity(ua)
+	req.Header.Set("User-Agent", identity.userAgent)
+	// 只在原本走 Codex 协议的请求上配对身份头，清除覆写留下的小写键。
+	if codexHeaders {
+		deleteOpenAIHeaderEqualFold(req.Header, "originator")
+		deleteOpenAIHeaderEqualFold(req.Header, "version")
+		req.Header.Set("Originator", identity.originator)
+		req.Header.Set("Version", identity.version)
+	}
+}
+
 // testOpenAIAccountConnection tests an OpenAI account's connection
 func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, mode string) error {
 	ctx := c.Request.Context()
@@ -1001,8 +1025,8 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	if isOAuth {
 		upstreamTestModelID = normalizeOpenAIModelForUpstream(credentialAccount, testModelID)
 	}
-	// A standard Platform API connectivity test must not identify as Codex:
-	// an organization can have Responses access without Codex API-key access.
+	// Platform API keys may lack Codex access. Keep the standard Responses
+	// payload and omit the Codex probe headers even with a versioned test UA.
 	officialAPIKey := credentialAccount.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(apiURL)
 	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth)
 	if officialAPIKey {
@@ -1059,8 +1083,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
 	}
 
-	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+	applyOpenAIAccountTestHeaders(c, req, credentialAccount)
 
 	// Get proxy URL
 	proxyURL := ""
@@ -2267,8 +2290,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	// 官方 OpenCode / Command Code 上游收敛为规范客户端 UA，与真实转发路径一致。
 	applyOpenCodeUpstreamUserAgent(account, apiURL, req.Header)
 
-	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	applyOpenAIAccountTestHeaders(c, req, account)
 	applyOpenCodeSessionHeader(c, account, apiURL, req.Header, payloadBytes)
 
 	proxyURL := ""
@@ -2401,8 +2423,7 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 		}
 	}
 
-	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	applyOpenAIAccountTestHeaders(c, req, account)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -3238,8 +3259,7 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+authToken)
 
-	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	applyOpenAIAccountTestHeaders(c, req, account)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -3378,6 +3398,7 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 	// 与真实转发一致：账号级自定义 UA 同样作为管理员显式配置传入，否则测试用的身份
 	// 与该账号真实出站的身份不是同一个（issue #3901 的配对不变式由收口保证）。
 	enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
+	applyOpenAIAccountTestHeaders(c, req, credentialAccount)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {

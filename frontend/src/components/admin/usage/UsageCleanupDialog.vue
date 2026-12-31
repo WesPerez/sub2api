@@ -10,6 +10,7 @@
         mode="cleanup"
         :exporting="false"
         :show-actions="false"
+        :allow-account-search="false"
         @change="noop"
       />
 
@@ -147,7 +148,7 @@ const emit = defineEmits(['close'])
 const { t } = useI18n()
 const appStore = useAppStore()
 
-const localFilters = ref<Partial<CreateUsageCleanupTaskRequest>>({})
+const localFilters = ref<Partial<CreateUsageCleanupTaskRequest> & Pick<AdminUsageQueryParams, 'account_search'>>({})
 const localStartDate = ref('')
 const localEndDate = ref('')
 const cleanupModelOptions = computed(() => {
@@ -180,6 +181,7 @@ const resetFilters = () => {
     user_id: props.filters.user_id,
     api_key_id: props.filters.api_key_id,
     account_id: props.filters.account_id,
+    account_search: props.filters.account_search,
     group_id: props.filters.group_id,
     model: props.filters.model,
     request_type: props.filters.request_type,
@@ -310,8 +312,14 @@ const openCancelConfirm = (task: UsageCleanupTask) => {
   cancelConfirmVisible.value = true
 }
 
+const cleanupError = computed(() => {
+  if (localFilters.value.account_search?.trim()) return t('admin.usage.cleanup.selectAccountForKeyword')
+  if (!localStartDate.value || !localEndDate.value) return t('admin.usage.cleanup.missingRange')
+  return ''
+})
+
 const cleanupPayload = computed<CreateUsageCleanupTaskRequest | null>(() => {
-  if (!localStartDate.value || !localEndDate.value) return null
+  if (cleanupError.value) return null
 
   const payload: CreateUsageCleanupTaskRequest = {
     start_date: localStartDate.value,
@@ -352,7 +360,7 @@ const cleanupPayload = computed<CreateUsageCleanupTaskRequest | null>(() => {
 
 const cleanupScope = computed(() => {
   const payload = cleanupPayload.value
-  if (!payload) return t('admin.usage.cleanup.missingRange')
+  if (!payload) return cleanupError.value
   const hasRequestType = payload.request_type != null || payload.stream != null
   const billingTypes = [t('admin.usage.billingTypeBalance'), t('admin.usage.billingTypeSubscription')]
   return [
@@ -370,7 +378,7 @@ const cleanupScope = computed(() => {
 const submitCleanup = async () => {
   const payload = cleanupPayload.value
   if (!payload) {
-    appStore.showError(t('admin.usage.cleanup.missingRange'))
+    appStore.showError(cleanupError.value)
     confirmVisible.value = false
     return
   }

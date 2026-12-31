@@ -570,6 +570,44 @@ func TestAccountTestService_OpenAI401SetsPermanentErrorOnly(t *testing.T) {
 	require.Nil(t, account.RateLimitResetAt)
 }
 
+func TestOpenAIAccountTestHeaders(t *testing.T) {
+	codexCanonicalUAMu.RLock()
+	previous := codexCanonicalUAResolver
+	codexCanonicalUAMu.RUnlock()
+	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(previous) })
+	const ua = "codex_cli_rs/0.200.1 (Linux)"
+	SetCodexCanonicalUserAgentResolver(func() string { return ua })
+
+	for _, tt := range []struct {
+		name, platform, override, want string
+		background                     bool
+	}{
+		{"default", PlatformOpenAI, "", ua, false},
+		{"non-Codex override", PlatformOpenAI, "python-httpx/0.28", ua, false},
+		{"missing version", PlatformOpenAI, "codex_cli_rs/", ua, false},
+		{"configured Codex", PlatformOpenAI, "codex_vscode/0.150.0 (Mac)", "codex_vscode/0.200.1 (Mac)", false},
+		{"scheduled", PlatformOpenAI, "", "", true},
+		{"scheduled override", PlatformOpenAI, "custom/1", "custom/1", true},
+		{"other platform", PlatformAnthropic, "custom/2", "custom/2", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := newTestContext()
+			c.Set(accountTestBackgroundKey, tt.background)
+			req, err := http.NewRequest(http.MethodPost, "https://example.com/v1/chat/completions", nil)
+			require.NoError(t, err)
+			account := &Account{Platform: tt.platform, Type: AccountTypeAPIKey, Credentials: map[string]any{
+				credKeyHeaderOverrideEnabled: true,
+				credKeyHeaderOverrides:       map[string]any{"User-Agent": tt.override, "X-Test": "kept"},
+			}}
+			applyOpenAIAccountTestHeaders(c, req, account)
+			require.Equal(t, tt.want, req.UserAgent())
+			require.Equal(t, "kept", getHeaderRaw(req.Header, "x-test"))
+			require.Empty(t, req.Header.Get("Originator"))
+			require.Empty(t, req.Header.Get("Version"))
+		})
+	}
+}
+
 func TestAccountTestService_OfficialOpenAIAPIKeyResponsesUsesStandardRequest(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, baseURL := range []string{"", "https://api.openai.com/v1"} {
@@ -590,7 +628,7 @@ func TestAccountTestService_OfficialOpenAIAPIKeyResponsesUsesStandardRequest(t *
 			req := upstream.requests[0]
 			require.Equal(t, openaiPlatformAPIURL, req.URL.String())
 			require.Equal(t, "Bearer sk-test", req.Header.Get("Authorization"))
-			require.NotEqual(t, codexCLIUserAgent, req.UserAgent())
+			require.Equal(t, CodexCanonicalUserAgent(), req.UserAgent())
 			for _, key := range []string{"Originator", "Version", "OpenAI-Beta", "X-Codex-Window-ID"} {
 				require.Empty(t, req.Header.Get(key), key)
 			}
@@ -599,6 +637,8 @@ func TestAccountTestService_OfficialOpenAIAPIKeyResponsesUsesStandardRequest(t *
 			require.Equal(t, "gpt-5.4", gjson.GetBytes(body, "model").String())
 			require.True(t, gjson.GetBytes(body, "stream").Bool())
 			require.False(t, gjson.GetBytes(body, "instructions").Exists())
+			require.Equal(t, "hi", gjson.GetBytes(body, "input.0.content.0.text").String())
+			require.False(t, gjson.GetBytes(body, "reasoning").Exists())
 		})
 	}
 }
@@ -620,8 +660,10 @@ func TestAccountTestService_CustomOpenAIAPIKeyResponsesUsesCodexProbeHeaders(t *
 		Type:        AccountTypeAPIKey,
 		Concurrency: 1,
 		Credentials: map[string]any{
-			"api_key":  "sk-test",
-			"base_url": "https://compat-upstream.example/v1",
+			"api_key":                    "sk-test",
+			"base_url":                   "https://compat-upstream.example/v1",
+			credKeyHeaderOverrideEnabled: true,
+			credKeyHeaderOverrides:       map[string]any{"User-Agent": "Go-http-client/1.1", "Originator": "other", "Version": "1"},
 		},
 		Extra: map[string]any{openai_compat.ExtraKeyResponsesSupported: true},
 	}
@@ -632,6 +674,8 @@ func TestAccountTestService_CustomOpenAIAPIKeyResponsesUsesCodexProbeHeaders(t *
 	req := upstream.requests[0]
 	require.Equal(t, "https://compat-upstream.example/v1/responses", req.URL.String())
 	requireOpenAICodexProbeHeaders(t, req.Header)
+	require.NotContains(t, req.Header, "originator")
+	require.NotContains(t, req.Header, "version")
 }
 
 func TestAccountTestService_OpenAIAPIKeyResponsesUnsupportedUsesChatCompletionsPath(t *testing.T) {
@@ -672,6 +716,7 @@ func TestAccountTestService_OpenAIAPIKeyResponsesUnsupportedUsesChatCompletionsP
 	require.NotNil(t, upstream.lastReq)
 	require.Equal(t, HTTPUpstreamProfileOpenAI, HTTPUpstreamProfileFromContext(upstream.lastReq.Context()))
 	require.Equal(t, "https://compat-upstream.example/v1/chat/completions", upstream.lastReq.URL.String())
+	require.Equal(t, CodexCanonicalUserAgent(), upstream.lastReq.UserAgent())
 	require.Equal(t, "Bearer sk-test", upstream.lastReq.Header.Get("Authorization"))
 	require.Equal(t, "text/event-stream", upstream.lastReq.Header.Get("Accept"))
 	require.Equal(t, "gpt-5.4", gjson.GetBytes(upstream.lastBody, "model").String())
