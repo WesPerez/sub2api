@@ -1652,12 +1652,14 @@ func TestOpenAIStreamingTimeout(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "stream data interval timeout") {
 		t.Fatalf("expected stream timeout error, got %v", err)
 	}
-	if !strings.Contains(rec.Body.String(), "\"type\":\"error\"") || !strings.Contains(rec.Body.String(), "stream_timeout") {
-		t.Fatalf("expected OpenAI-compatible error SSE event, got %q", rec.Body.String())
-	}
-	payload := strings.TrimSpace(strings.TrimPrefix(rec.Body.String(), "event: error\ndata: "))
-	require.Equal(t, "stream_timeout", gjson.Get(payload, "code").String())
-	require.False(t, gjson.Get(payload, "error").Exists())
+	require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.failed\n"))
+	require.NotContains(t, rec.Body.String(), "event: error\n")
+	require.NotContains(t, rec.Body.String(), "response.completed")
+	payload := strings.TrimSpace(strings.TrimPrefix(rec.Body.String(), "event: response.failed\ndata: "))
+	require.True(t, gjson.Valid(payload))
+	require.Equal(t, "response.failed", gjson.Get(payload, "type").String())
+	require.Equal(t, "failed", gjson.Get(payload, "response.status").String())
+	require.Equal(t, "stream_timeout", gjson.Get(payload, "response.error.code").String())
 	require.True(t, IsResponseCommitted(c))
 }
 
@@ -1750,22 +1752,23 @@ func TestOpenAIStreamingReadErrorAfterOutputUsesResponsesErrorSchema(t *testing.
 			require.NotContains(t, body, "stream ID")
 			require.NotContains(t, body, "response.completed")
 			require.NotContains(t, body, "[DONE]")
-			require.Equal(t, 1, strings.Count(body, "event: error\n"))
+			require.Equal(t, 1, strings.Count(body, "event: response.failed\n"))
+			require.NotContains(t, body, "event: error\n")
 			require.True(t, IsResponseCommitted(c), "the handler must not append another failure")
 			var events []gjson.Result
 			for _, line := range strings.Split(body, "\n") {
 				if strings.HasPrefix(line, "data: ") {
 					event := gjson.Parse(strings.TrimPrefix(line, "data: "))
-					if event.Get("type").String() == "error" {
+					if event.Get("type").String() == "response.failed" {
 						events = append(events, event)
 					}
 				}
 			}
 			require.Len(t, events, 1)
-			require.Equal(t, tc.code, events[0].Get("code").String())
-			require.NotEmpty(t, events[0].Get("message").String())
-			require.False(t, events[0].Get("error").Exists(), "Responses errors have top-level fields")
-			require.True(t, events[0].Get("param").Exists())
+			require.Equal(t, tc.code, events[0].Get("response.error.code").String())
+			require.NotEmpty(t, events[0].Get("response.error.message").String())
+			require.Equal(t, "failed", events[0].Get("response.status").String())
+			require.NotEmpty(t, events[0].Get("response.id").String())
 		})
 	}
 }
@@ -2884,12 +2887,14 @@ func TestOpenAIStreamingTooLong(t *testing.T) {
 	if !errors.Is(err, bufio.ErrTooLong) {
 		t.Fatalf("expected ErrTooLong, got %v", err)
 	}
-	if !strings.Contains(rec.Body.String(), "\"type\":\"error\"") || !strings.Contains(rec.Body.String(), "response_too_large") {
-		t.Fatalf("expected OpenAI-compatible error SSE event, got %q", rec.Body.String())
-	}
-	payload := strings.TrimSpace(strings.TrimPrefix(rec.Body.String(), "event: error\ndata: "))
-	require.Equal(t, "response_too_large", gjson.Get(payload, "code").String())
-	require.False(t, gjson.Get(payload, "error").Exists())
+	require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.failed\n"))
+	require.NotContains(t, rec.Body.String(), "event: error\n")
+	require.NotContains(t, rec.Body.String(), "response.completed")
+	payload := strings.TrimSpace(strings.TrimPrefix(rec.Body.String(), "event: response.failed\ndata: "))
+	require.True(t, gjson.Valid(payload))
+	require.Equal(t, "response.failed", gjson.Get(payload, "type").String())
+	require.Equal(t, "failed", gjson.Get(payload, "response.status").String())
+	require.Equal(t, "response_too_large", gjson.Get(payload, "response.error.code").String())
 	require.True(t, IsResponseCommitted(c))
 }
 
@@ -4163,4 +4168,87 @@ func TestHandleCompatErrorResponseCyberPolicyEarlyReturn(t *testing.T) {
 	require.Contains(t, gotMsg, "flagged for cyber policy")
 	require.NotContains(t, gotMsg, "Upstream request failed")
 	require.NotNil(t, GetOpsCyberPolicy(c))
+}
+
+func TestRouterBusyStickyOnlyBorrowsEquivalentCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name                                              string
+		managed, retry, waiting, available, prior, borrow bool
+	}{
+		{"first waiter retains locality", true, false, false, true, false, false},
+		{"newcomer while queued", true, false, true, true, false, true},
+		{"second window without a previous account", true, true, false, true, false, true},
+		{"existing retry preference", true, true, true, true, true, false},
+		{"both busy", true, true, false, false, false, false},
+		{"direct client", false, false, true, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := int64(1)
+			a := Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 3, GroupIDs: []int64{group}, Credentials: map[string]any{"base_url": "https://example.com"}}
+			b := a
+			b.ID = 2
+			cache := &stubGatewayCache{sessionBindings: map[string]int64{"openai:session": 1}}
+			slots := stubConcurrencyCache{acquireResults: map[int64]bool{1: false, 2: tc.available}, waitCounts: map[int64]int{}}
+			if tc.waiting {
+				slots.waitCounts[1] = 1
+			}
+			s := &OpenAIGatewayService{
+				cache: cache, accountRepo: stubOpenAIAccountRepo{accounts: []Account{a, b}},
+				concurrencyService: NewConcurrencyService(slots),
+			}
+			ctx := context.Background()
+			if tc.managed {
+				ctx = WithRouterSlotDeadline(ctx, time.Now().Add(time.Second), tc.retry)
+			}
+			if tc.prior {
+				ctx = WithOpenAIAccountPreference(ctx, OpenAIAccountHint(&b))
+			}
+			got, err := s.SelectAccountWithLoadAwareness(ctx, &group, "session", "gpt-4", nil)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			require.Equal(t, tc.borrow, got.Acquired)
+			require.Equal(t, tc.borrow, got.RouterCapacitySpillover)
+			if got.ReleaseFunc != nil {
+				defer got.ReleaseFunc()
+			}
+			if tc.borrow {
+				require.EqualValues(t, 2, got.Account.ID)
+				require.True(t, got.PreserveStickyBinding())
+			} else {
+				require.EqualValues(t, 1, got.Account.ID)
+				require.NotNil(t, got.WaitPlan)
+				require.True(t, got.stickySessionHit)
+			}
+			require.EqualValues(t, 1, cache.sessionBindings["openai:session"])
+		})
+	}
+}
+
+func TestRouterCapacityPoolBoundaries(t *testing.T) {
+	a := Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://example.com/v1"}}
+	b := a
+	b.ID = 2
+	require.True(t, sameRouterCapacityPool(&a, &b, "gpt-4"))
+	require.False(t, sameRouterCapacityPool(&a, &a, "gpt-4"))
+	for _, change := range []func(*Account){
+		func(c *Account) { c.Credentials = map[string]any{"base_url": "https://other.example.com/v1"} },
+		func(c *Account) {
+			c.Credentials = map[string]any{"base_url": "https://example.com/v1", "model_mapping": map[string]any{"gpt-4": "other"}}
+		},
+		func(c *Account) { c.Credentials = map[string]any{"base_url": "https://example.com/v1?tenant=other"} },
+		func(c *Account) {
+			c.Credentials = map[string]any{"base_url": "https://example.com/v1", credKeyHeaderOverrideEnabled: true}
+		},
+		func(c *Account) { c.Extra = map[string]any{openAILongContextBillingEnabledKey: true} },
+		func(c *Account) { c.Extra = map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true} },
+		func(c *Account) { c.Priority++ },
+		func(c *Account) { rate := 2.0; c.RateMultiplier = &rate },
+		func(c *Account) { c.ProxyID = new(int64) },
+		func(c *Account) { c.ParentAccountID = new(int64) },
+		func(c *Account) { c.Type = AccountTypeOAuth },
+	} {
+		other := b
+		change(&other)
+		require.False(t, sameRouterCapacityPool(&a, &other, "gpt-4"))
+	}
 }

@@ -70,6 +70,7 @@ func (a *antigravityChatStreamAdapter) emitResponseEvent(event *apicompat.Respon
 }
 
 type antigravityResponsesStreamAdapter struct {
+	observer       *gin.Context
 	anthropicState *apicompat.AnthropicEventToResponsesState
 }
 
@@ -97,6 +98,9 @@ func (a *antigravityResponsesStreamAdapter) WriteError(writer *antigravityClient
 
 func (a *antigravityResponsesStreamAdapter) emitResponseEvent(event apicompat.ResponsesStreamEvent, writer *antigravityClientWriter) {
 	if data, err := apicompat.ResponsesEventToSSE(event); err == nil {
+		if a.observer != nil {
+			observeRouterSSE(a.observer, data, event.Type)
+		}
 		writer.Write([]byte(data))
 	}
 }
@@ -642,12 +646,14 @@ func (s *AntigravityGatewayService) handleResponsesStreamingFromAntigravity(
 	startTime time.Time,
 	originalModel string,
 ) (*antigravityStreamResult, error) {
+	adapter := newAntigravityResponsesStreamAdapter(originalModel)
+	adapter.observer = c
 	return s.handleAntigravityCompatStreamAfterHeaders(
 		c,
 		resp,
 		startTime,
 		originalModel,
-		newAntigravityResponsesStreamAdapter(originalModel),
+		adapter,
 		"antigravity responses stream",
 	)
 }

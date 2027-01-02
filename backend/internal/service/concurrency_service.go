@@ -229,7 +229,8 @@ const (
 
 // ConcurrencyService 管理账号和用户的并发限制。
 type ConcurrencyService struct {
-	cache ConcurrencyCache
+	cache       ConcurrencyCache
+	routerSlots routerSlotQueues
 
 	accountLoadCacheTTL atomic.Int64
 	accountLoadCacheMu  sync.RWMutex
@@ -336,8 +337,7 @@ type UserLoadInfo struct {
 	LoadRate           int // 0-100+ (percent)
 }
 
-// AcquireAccountSlot attempts to acquire a concurrency slot for an account.
-// If the account is at max concurrency, it waits until a slot is available or timeout.
+// AcquireAccountSlot attempts to acquire a concurrency slot without blocking.
 // Returns a release function that MUST be called when the request completes.
 func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int) (*AcquireResult, error) {
 	// If maxConcurrency is 0 or negative, no limit
@@ -348,6 +348,15 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 		}, nil
 	}
 
+	// Only ordinary, movable Router streams participate. In particular, never
+	// reject a pinned WS turn just because an HTTP request is waiting.
+	managed := routerSlotManaged(ctx)
+	if managed && !s.routerSlots.canTry(ctx, accountID) {
+		return &AcquireResult{}, nil
+	}
+	if managed && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	// Generate unique request ID for this slot
 	requestID := generateRequestID()
 
@@ -357,16 +366,23 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 	}
 
 	if acquired {
-		return &AcquireResult{
+		result := &AcquireResult{
 			Acquired: true,
 			ReleaseFunc: func() {
 				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				if err := s.cache.ReleaseAccountSlot(bgCtx, accountID, requestID); err != nil {
 					logger.LegacyPrintf("service.concurrency", "Warning: failed to release account slot for %d (req=%s): %v", accountID, requestID, err)
+					return
 				}
+				s.routerSlots.wake(accountID)
 			},
-		}, nil
+		}
+		if managed && ctx.Err() != nil {
+			result.ReleaseFunc()
+			return nil, ctx.Err()
+		}
+		return result, nil
 	}
 
 	return &AcquireResult{
@@ -596,12 +612,12 @@ func (s *ConcurrencyService) getAccountsLoadBatch(ctx context.Context, accounts 
 		return cached, nil
 	}
 
-	value, err, _ := s.accountLoadGroup.Do(key, func() (any, error) {
+	value, err, _ := doContextSingleflight(ctx, &s.accountLoadGroup, key, func() (any, error) {
 		now := time.Now()
 		if cached, ok := s.getCachedAccountLoadBatch(key, now); ok {
 			return cached, nil
 		}
-		loadMap, fetchErr := s.fetchAccountsLoadBatch(ctx, accounts)
+		loadMap, fetchErr := s.fetchAccountsLoadBatch(context.WithoutCancel(ctx), accounts)
 		if fetchErr != nil {
 			return nil, fetchErr
 		}
@@ -625,7 +641,7 @@ func (s *ConcurrencyService) fetchAccountsLoadBatch(ctx context.Context, account
 	}
 	baseCtx := context.Background()
 	if ctx != nil {
-		baseCtx = context.WithoutCancel(ctx)
+		baseCtx = ctx
 	}
 	redisCtx, cancel := context.WithTimeout(baseCtx, accountLoadBatchFetchTimeout)
 	defer cancel()

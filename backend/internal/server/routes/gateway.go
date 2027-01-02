@@ -679,6 +679,7 @@ func compositeTargetPlatformMiddleware(
 		isVideoReadEnabled = videoReadEnabled[0]
 	}
 	return func(c *gin.Context) {
+		middleware.MarkGatewayStage(c, "allowlist_done")
 		apiKey, ok := middleware.GetAPIKeyFromContext(c)
 		if !ok || apiKey == nil || apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite {
 			c.Next()
@@ -690,6 +691,7 @@ func compositeTargetPlatformMiddleware(
 		}
 
 		body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
+		middleware.MarkGatewayStage(c, "composite_body_ready")
 		if err != nil {
 			if middleware.RejectRequestBodyReadError(c, "middleware.composite_route", err) {
 				return
@@ -704,6 +706,7 @@ func compositeTargetPlatformMiddleware(
 		model := requestmodel.FromBodyForRoute(routePath, c.GetHeader("Content-Type"), body)
 		if model != "" {
 			decision, err := resolver.Resolve(c.Request.Context(), apiKey.Group.ID, model, compositeRouteEndpointForPath(c.Request.URL.Path))
+			middleware.MarkGatewayStage(c, "composite_resolved")
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"type": "server_error", "message": "Failed to resolve composite model route"}})
 				c.Abort()

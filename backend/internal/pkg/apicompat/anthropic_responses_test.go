@@ -1950,6 +1950,121 @@ func TestOpus55ResponsesAdaptiveThinkingAndToolChoice(t *testing.T) {
 	require.Equal(t, "enabled", old.Thinking.Type)
 }
 
+func TestMessagesSignedThinkingRoundTrip(t *testing.T) {
+	scope := NewAnthropicThinkingScope("public-model", "upstream-v2")
+	for _, block := range []AnthropicContentBlock{
+		{Type: "thinking", Signature: "signed"},
+		{Type: "thinking", Thinking: "plan", Signature: "signed"},
+		{Type: "redacted_thinking", Data: "opaque"},
+	} {
+		source := &AnthropicResponse{Model: "provider-alias", Content: []AnthropicContentBlock{
+			block, {Type: "text", Text: "checking"}, {Type: "tool_use", ID: "toolu_1", Name: "lookup", Input: json.RawMessage(`{}`)},
+		}}
+		output := scope.Response(source).Output
+		require.Len(t, output, 3)
+		require.Equal(t, "reasoning", output[0].Type)
+		require.NotEmpty(t, output[0].EncryptedContent)
+		require.Equal(t, "message", output[1].Type)
+		require.Equal(t, "function_call", output[2].Type)
+		temperature := 0.5
+		raw, err := json.Marshal([]any{output[0], output[1], output[2],
+			ResponsesInputItem{Type: "function_call_output", CallID: output[2].CallID, Output: "ok"}})
+		require.NoError(t, err)
+		req := &ResponsesRequest{Model: "upstream-v2", Input: raw, Reasoning: &ResponsesReasoning{Effort: "low"},
+			Temperature: &temperature, ToolChoice: json.RawMessage(`"required"`)}
+		converted, err := scope.Request(req)
+		require.NoError(t, err)
+		require.Nil(t, converted.Thinking)
+		require.Equal(t, &temperature, converted.Temperature)
+		require.Len(t, converted.Messages, 2)
+		var blocks []AnthropicContentBlock
+		require.NoError(t, json.Unmarshal(converted.Messages[0].Content, &blocks))
+		require.Equal(t, source.Content, blocks)
+		require.Contains(t, string(converted.Messages[1].Content), "tool_result")
+		for _, other := range []AnthropicThinkingScope{
+			{}, NewAnthropicThinkingScope("other-model", "upstream-v2"), NewAnthropicThinkingScope("public-model", "upstream-v3"),
+		} {
+			foreign, err := other.Request(req)
+			require.NoError(t, err)
+			wireBytes, err := json.Marshal(foreign.Messages)
+			require.NoError(t, err)
+			wire := string(wireBytes)
+			require.NotContains(t, wire, `"type":"thinking"`)
+			require.NotContains(t, wire, `"type":"redacted_thinking"`)
+			if other.OriginModel != "" {
+				require.NotContains(t, wire, `"type":"tool_use"`)
+				require.NotContains(t, wire, `"type":"tool_result"`)
+				require.Contains(t, wire, "Recorded tool input")
+				require.Contains(t, wire, "Recorded tool output")
+				require.Contains(t, wire, "End of recorded tool output")
+				if block.Thinking != "" {
+					require.Contains(t, wire, "Portable provider context summary:\\n"+block.Thinking)
+				} else {
+					require.NotContains(t, wire, "Portable provider context summary:")
+				}
+			} else {
+				require.NotContains(t, wire, "signed")
+				require.NotContains(t, wire, "opaque")
+			}
+		}
+	}
+	// Multi-turn failover: mismatched turn downgrades paired parallel calls once
+	// (dropping dangling calls), while a later matching turn keeps signed replay.
+	scopeV3 := NewAnthropicThinkingScope("public-model", "upstream-v3")
+	turn1Out := scope.Response(&AnthropicResponse{Model: "provider-v2", Content: []AnthropicContentBlock{
+		{Type: "thinking", Thinking: "old plan", Signature: "sig-v2"},
+		{Type: "text", Text: "step 1"},
+		{Type: "tool_use", ID: "toolu_p1", Name: "lookup", Input: json.RawMessage(`{"k":"a"}`)},
+		{Type: "tool_use", ID: "toolu_p2", Name: "lookup", Input: json.RawMessage(`{"k":"b"}`)},
+		{Type: "tool_use", ID: "toolu_orphan", Name: "lookup", Input: json.RawMessage(`{}`)},
+	}}).Output
+	turn2Out := scopeV3.Response(&AnthropicResponse{Model: "provider-v3", Content: []AnthropicContentBlock{
+		{Type: "thinking", Thinking: "new plan", Signature: "sig-v3"},
+		{Type: "text", Text: "step 2"},
+		{Type: "tool_use", ID: "toolu_v3", Name: "lookup", Input: json.RawMessage(`{"k":"c"}`)},
+	}}).Output
+	multiRaw, err := json.Marshal([]any{
+		ResponsesInputItem{Type: "message", Role: "user", Content: json.RawMessage(`"start"`)},
+		turn1Out[0], turn1Out[1], turn1Out[2], turn1Out[3], turn1Out[4],
+		ResponsesInputItem{Type: "function_call_output", CallID: turn1Out[2].CallID, Output: "res-a"},
+		ResponsesInputItem{Type: "function_call_output", CallID: turn1Out[3].CallID, Output: ""},
+		turn2Out[0], turn2Out[1], turn2Out[2],
+		ResponsesInputItem{Type: "function_call_output", CallID: turn2Out[2].CallID, Output: "res-c"},
+	})
+	require.NoError(t, err)
+	multiReq, err := scopeV3.Request(&ResponsesRequest{Model: "upstream-v3", Input: multiRaw})
+	require.NoError(t, err)
+	multiWireBytes, err := json.Marshal(multiReq.Messages)
+	require.NoError(t, err)
+	multiWire := string(multiWireBytes)
+	require.Equal(t, 1, strings.Count(multiWire, "Portable provider context summary:\\nold plan"))
+	require.Contains(t, multiWire, "Recorded tool input for lookup (call_id="+turn1Out[2].CallID+")")
+	require.Contains(t, multiWire, "Recorded tool input for lookup (call_id="+turn1Out[3].CallID+")")
+	require.Contains(t, multiWire, "(empty)")
+	require.NotContains(t, multiWire, "toolu_orphan")
+	require.NotContains(t, multiWire, "sig-v2")
+	require.Len(t, multiReq.Messages, 5)
+	var turn2Blocks []AnthropicContentBlock
+	require.NoError(t, json.Unmarshal(multiReq.Messages[3].Content, &turn2Blocks))
+	require.Len(t, turn2Blocks, 3)
+	require.Equal(t, "thinking", turn2Blocks[0].Type)
+	require.Equal(t, "sig-v3", turn2Blocks[0].Signature)
+	require.Equal(t, "text", turn2Blocks[1].Type)
+	require.Equal(t, "tool_use", turn2Blocks[2].Type)
+	require.Equal(t, "toolu_v3", turn2Blocks[2].ID)
+	require.Contains(t, string(multiReq.Messages[4].Content), `"tool_use_id":"toolu_v3"`)
+
+	unsigned := &AnthropicResponse{Model: "relay", Content: []AnthropicContentBlock{
+		{Type: "thinking", Thinking: "summary"}, {Type: "text", Text: "a"}, {Type: "text", Text: "b"},
+	}}
+	output := scope.Response(unsigned).Output
+	require.Len(t, output, 2)
+	require.Empty(t, output[0].EncryptedContent)
+	require.Len(t, output[1].Content, 2)
+	unsigned.Content[0].Signature = "signed"
+	require.Empty(t, AnthropicToResponsesResponse(unsigned).Output[0].EncryptedContent)
+}
+
 func TestClaudeSignedThinkingResponsesRoundTrip(t *testing.T) {
 	for _, model := range []string{"claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"} {
 		t.Run(model, func(t *testing.T) { testSignedThinkingResponsesRoundTrip(t, model) })

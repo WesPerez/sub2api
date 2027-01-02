@@ -604,3 +604,30 @@ func TestForwardAsAnthropic_InspectedContextDoesNotFabricateEffortFromMappedMode
 	require.NotNil(t, result)
 	require.Nil(t, result.RequestedReasoningEffort)
 }
+
+func TestOpenAIFirstOutputConvertedHeaderDeadline(t *testing.T) {
+	for _, messages := range []bool{true, false} {
+		upstream := &blockingOpenAIResponseHeaderUpstream{canceled: make(chan struct{})}
+		svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+		svc.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 1
+		account := forceChatResponsesFallbackAccount()
+		model := "gpt-5.4"
+		if messages {
+			account = nativeAnthropicTestAccount()
+			account.Credentials["base_url"] = "http://anthropic.example"
+			model = "k3"
+		}
+		body := []byte(fmt.Sprintf(`{"model":%q,"stream":true,"store":false,"input":"hello"}`, model))
+		c := adaptiveProtocolTestContext("/v1/responses", body)
+		_, err := svc.Forward(context.Background(), c, account, body)
+		var failure *UpstreamFailoverError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, FirstOutputTimeoutReason, failure.Reason)
+		require.False(t, c.Writer.Written())
+		select {
+		case <-upstream.canceled:
+		default:
+			t.Fatal("transport was not canceled")
+		}
+	}
+}

@@ -2022,6 +2022,27 @@ func TestLogOpsStreamError_NonStreamInBandContentPolicy(t *testing.T) {
 	require.Contains(t, job.entry.ErrorBody, "PROHIBITED_CONTENT")
 }
 
+func TestLogOpsStreamError_RequestScopedSafetyCategory(t *testing.T) {
+	setupOpsErrorLogTestQueue(t, 4)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	setOpsRequestContext(c, "gemini-test", false)
+	service.MarkOpsStreamErrorValue(c, service.OpsStreamError{
+		ErrType: service.ContentModerationActionCyberPolicy, Code: "SAFETY", Message: "Gemini content policy stop",
+		IntendedStatus: http.StatusBadRequest, RequestScoped: true, NonStream: true,
+	})
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	logOpsStreamError(c, ops, http.StatusOK)
+	require.Equal(t, int64(1), OpsErrorLogQueueLength())
+	entry := (<-opsErrorLogQueue).entry
+	require.NotNil(t, entry)
+	require.Equal(t, "cyber", service.MapUserErrorCategory(entry.ErrorPhase, entry.ErrorType))
+	require.True(t, entry.IsBusinessLimited)
+	require.False(t, entry.Stream)
+	require.Nil(t, entry.UpstreamStatusCode)
+	require.False(t, shouldSkipOpsErrorLogForCyber(c))
+}
+
 // 请求级带内结果（RequestScoped）：此前尝试残留的上游错误上下文不参与分类、不做上游归因，
 // 按业务限制计；透传规则的 skip_monitoring 残留也不影响它落库。
 func TestLogOpsStreamError_RequestScopedIgnoresResidualUpstreamContext(t *testing.T) {

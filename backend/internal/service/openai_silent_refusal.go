@@ -269,6 +269,8 @@ func newOpenAISilentRefusalFailoverError(c *gin.Context, account *Account, upstr
 	}
 }
 
+const EmptyResponsesCompletedReason GatewayFailureReason = "empty_responses_completed"
+
 // newOpenAIResponsesEmptyCompletedFailoverError marks an empty
 // response.completed terminal event as a retryable upstream anomaly. OpenAI
 // Responses streams that deliver only response.created + response.completed
@@ -302,6 +304,7 @@ func newOpenAIResponsesEmptyCompletedFailoverError(c *gin.Context, account *Acco
 		headers.Set("x-request-id", strings.TrimSpace(upstreamRequestID))
 	}
 	return &UpstreamFailoverError{
+		Reason:          EmptyResponsesCompletedReason,
 		StatusCode:      http.StatusBadGateway,
 		ResponseBody:    openAISilentRefusalErrorBody(),
 		ResponseHeaders: headers,

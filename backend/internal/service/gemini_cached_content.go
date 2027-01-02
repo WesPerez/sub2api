@@ -1077,7 +1077,7 @@ func (s *GeminiCachedContentService) doUpstream(ctx context.Context, account *Ac
 		if apiKey == "" {
 			return nil, geminiCachedContentNotSent(errors.New("gemini api_key not configured"))
 		}
-		req.Header.Set("x-goog-api-key", apiKey)
+		setGeminiAPIKeyHeaders(req, apiKey, account.geminiUserAgent())
 	case AccountTypeServiceAccount:
 		if s.compat.tokenProvider == nil {
 			return nil, geminiCachedContentNotSent(errors.New("gemini token provider not configured"))

@@ -1554,7 +1554,13 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 	var isBusinessLimited bool
 	if streamErr.RequestScoped {
 		// 请求级带内结果只按错误类型分类，此前尝试残留的上游错误上下文不参与判定。
-		phase = classifyOpsPhase(normalizedType, streamErr.Message, streamErr.Code)
+		if streamErr.ErrType == service.ContentModerationActionCyberPolicy {
+			// Gemini compatibility refusals use the dashboard safety category
+			// without creating a moderation event or blocking a session.
+			normalizedType, phase = streamErr.ErrType, "request"
+		} else {
+			phase = classifyOpsPhase(normalizedType, streamErr.Message, streamErr.Code)
+		}
 		isBusinessLimited = true
 		errorOwner = classifyOpsErrorOwner(phase, streamErr.Message)
 		errorSource = classifyOpsErrorSource(phase, streamErr.Message)

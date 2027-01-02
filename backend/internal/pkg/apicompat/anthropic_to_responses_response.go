@@ -2,10 +2,12 @@ package apicompat
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,14 +20,34 @@ import (
 
 const anthropicThinkingEnvelopePrefix = "anthropic-thinking-v1:"
 
-func encodeAnthropicThinking(block AnthropicContentBlock) string {
-	// Only fields belonging to the signed thinking block are retained.
-	payload, _ := json.Marshal(struct {
-		Type      string `json:"type"`
-		Thinking  string `json:"thinking"`
-		Signature string `json:"signature,omitempty"`
-		Data      string `json:"data,omitempty"`
-	}{block.Type, block.Thinking, block.Signature, block.Data})
+// AnthropicThinkingScope binds replay to the public route and its resolved model.
+// The mapping fingerprint is a compatibility check. Only the upstream can
+// authenticate a signature. Do not expose internal model aliases on the wire.
+type AnthropicThinkingScope struct {
+	OriginModel string `json:"origin_model,omitempty"`
+	Mapping     string `json:"mapping,omitempty"`
+}
+
+func NewAnthropicThinkingScope(original, mapped string) AnthropicThinkingScope {
+	sum := sha256.Sum256([]byte(mapped))
+	return AnthropicThinkingScope{OriginModel: original, Mapping: hex.EncodeToString(sum[:])}
+}
+
+type anthropicThinkingEnvelope struct {
+	AnthropicThinkingScope
+	Type      string `json:"type"`
+	Thinking  string `json:"thinking"`
+	Signature string `json:"signature,omitempty"`
+	Data      string `json:"data,omitempty"`
+}
+
+func signedThinking(block AnthropicContentBlock) bool {
+	return block.Type == "thinking" && block.Signature != "" ||
+		block.Type == "redacted_thinking" && block.Data != ""
+}
+
+func (scope AnthropicThinkingScope) encode(block AnthropicContentBlock) string {
+	payload, _ := json.Marshal(anthropicThinkingEnvelope{scope, block.Type, block.Thinking, block.Signature, block.Data})
 	return anthropicThinkingEnvelopePrefix + base64.RawStdEncoding.EncodeToString(payload)
 }
 
@@ -46,27 +68,47 @@ func anthropicCacheCreationInputTokens(usage AnthropicUsage) int {
 	return max(usage.CacheCreationInputTokens, 0)
 }
 
-// decodeAnthropicThinking reverses encodeAnthropicThinking. The caller checks
-// the envelope prefix; signature validity stays with the upstream.
+// decodeAnthropicThinking validates the shape of Chat reasoning details.
+// The caller checks the envelope prefix. The upstream validates signatures.
 func decodeAnthropicThinking(encrypted string) (AnthropicContentBlock, error) {
+	envelope, err := decodeAnthropicThinkingEnvelope(encrypted)
+	if err != nil {
+		return AnthropicContentBlock{}, err
+	}
+	return envelope.block(), nil
+}
+
+func (e anthropicThinkingEnvelope) block() AnthropicContentBlock {
+	return AnthropicContentBlock{Type: e.Type, Thinking: e.Thinking, Signature: e.Signature, Data: e.Data}
+}
+
+func decodeAnthropicThinkingEnvelope(encrypted string) (anthropicThinkingEnvelope, error) {
 	raw, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(encrypted, anthropicThinkingEnvelopePrefix))
 	if err != nil {
-		return AnthropicContentBlock{}, fmt.Errorf("invalid Anthropic thinking envelope: %w", err)
+		return anthropicThinkingEnvelope{}, fmt.Errorf("invalid Anthropic thinking envelope: %w", err)
 	}
-	var block AnthropicContentBlock
-	if err := json.Unmarshal(raw, &block); err != nil {
-		return AnthropicContentBlock{}, fmt.Errorf("invalid Anthropic thinking block: %w", err)
+	var envelope anthropicThinkingEnvelope
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return anthropicThinkingEnvelope{}, fmt.Errorf("invalid Anthropic thinking block: %w", err)
 	}
-	if (block.Type != "thinking" || block.Signature == "") && (block.Type != "redacted_thinking" || block.Data == "") {
-		return AnthropicContentBlock{}, fmt.Errorf("invalid Anthropic signed thinking block")
+	if !signedThinking(envelope.block()) {
+		return anthropicThinkingEnvelope{}, fmt.Errorf("invalid Anthropic signed thinking block")
 	}
-	return block, nil
+	return envelope, nil
 }
 
 // AnthropicToResponsesResponse converts an Anthropic Messages response into a
 // Responses API response. This is the reverse of ResponsesToAnthropic and
 // enables Anthropic upstream responses to be returned in OpenAI Responses format.
 func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
+	return AnthropicThinkingScope{}.Response(resp)
+}
+
+// Response keeps the upstream block order for signed Messages turns. Other
+// converters sharing AnthropicResponse retain their existing behavior.
+func (scope AnthropicThinkingScope) Response(resp *AnthropicResponse) *ResponsesResponse {
+	preserve := claude.PreservesThinkingSignatures(resp.Model) ||
+		scope.OriginModel != "" && slices.ContainsFunc(resp.Content, signedThinking)
 	id := resp.ID
 	if id == "" {
 		id = generateResponsesID()
@@ -87,8 +129,8 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 	for _, block := range resp.Content {
 		switch block.Type {
 		case "thinking", "redacted_thinking":
-			if claude.PreservesThinkingSignatures(resp.Model) && (block.Signature != "" || block.Data != "") {
-				item := ResponsesOutput{Type: "reasoning", ID: generateItemID(), EncryptedContent: encodeAnthropicThinking(block)}
+			if preserve && signedThinking(block) {
+				item := ResponsesOutput{Type: "reasoning", ID: generateItemID(), EncryptedContent: scope.encode(block)}
 				if block.Thinking != "" {
 					item.Summary = []ResponsesSummary{{Type: "summary_text", Text: block.Thinking}}
 				}
@@ -106,7 +148,7 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 				})
 			}
 		case "text":
-			if claude.PreservesThinkingSignatures(resp.Model) && block.Text != "" {
+			if preserve && block.Text != "" {
 				outputs = append(outputs, ResponsesOutput{Type: "message", ID: generateItemID(), Role: "assistant", Status: "completed", Content: []ResponsesContentPart{{Type: "output_text", Text: block.Text}}})
 				continue
 			}
@@ -238,6 +280,7 @@ type AnthropicEventToResponsesState struct {
 	CurrentSummary             string // reasoning
 	CurrentThinking            AnthropicContentBlock
 	PreserveThinkingSignatures bool
+	thinkingScope              AnthropicThinkingScope
 	textAccumBuffer            *strings.Builder
 	currentArgsBuffer          *strings.Builder
 	currentSummaryBuffer       *strings.Builder
@@ -276,6 +319,14 @@ func NewAnthropicEventToResponsesState() *AnthropicEventToResponsesState {
 	return &AnthropicEventToResponsesState{
 		Created: time.Now().Unix(),
 	}
+}
+
+func (scope AnthropicThinkingScope) StreamState() *AnthropicEventToResponsesState {
+	state := NewAnthropicEventToResponsesState()
+	state.Model = scope.OriginModel
+	state.thinkingScope = scope
+	state.PreserveThinkingSignatures = true
+	return state
 }
 
 func (state *AnthropicEventToResponsesState) mergeCacheCreationUsage(usage AnthropicUsage) {
@@ -861,9 +912,9 @@ func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []Response
 		}
 		item.Arguments = args
 	case "reasoning":
-		if state.PreserveThinkingSignatures && (state.CurrentThinking.Signature != "" || state.CurrentThinking.Data != "") {
+		if state.PreserveThinkingSignatures && signedThinking(state.CurrentThinking) {
 			state.CurrentThinking.Thinking = state.CurrentSummary
-			item.EncryptedContent = encodeAnthropicThinking(state.CurrentThinking)
+			item.EncryptedContent = state.thinkingScope.encode(state.CurrentThinking)
 		}
 		if state.CurrentSummary != "" {
 			item.Summary = []ResponsesSummary{{Type: "summary_text", Text: state.CurrentSummary}}

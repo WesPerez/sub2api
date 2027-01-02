@@ -434,6 +434,16 @@ func TestGenericCompositePool_SkipsQuotaAutoPausedOpenAIAccount(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	require.EqualValues(t, 44604, res.Account.ID, "内部解析候选池时全局 5h 配额暂停阈值同样生效")
+	if res.ReleaseFunc != nil {
+		res.ReleaseFunc()
+	}
+	retry := WithOpenAIAccountPreference(context.Background(), OpenAIAccountPreference{id: 44604, endpoint: "previous.invalid"})
+	res, err = svcLoadAware.SelectAccountWithLoadAwareness(retry, &groupID, "", model, nil, "", 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 44604, res.Account.ID, "端点避让回退也不能重新选中全局配额已暂停的账号")
+	if res.ReleaseFunc != nil {
+		res.ReleaseFunc()
+	}
 
 	// generic 池模型能力门保留平台特定约束（如 Antigravity thinking 后缀与 OpenAI 退役模型）。
 	poolCtx := genericPoolTestContext([]string{PlatformAntigravity, PlatformOpenAI})

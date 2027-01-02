@@ -188,7 +188,7 @@ func checkSelectedAccountModeration(c *gin.Context, accountID int64) *securityau
 }
 
 func selectionReleaseFunc(selection *service.AccountSelectionResult) func() {
-	if selection != nil && selection.Acquired {
+	if selection != nil && (selection.Acquired || selection.WaitPlan != nil) {
 		return selection.ReleaseFunc
 	}
 	return nil

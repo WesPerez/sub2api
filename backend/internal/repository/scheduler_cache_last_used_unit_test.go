@@ -72,6 +72,96 @@ func TestSchedulerCacheUpdateLastUsedUsesSideKeyWithoutRewritingPayloads(t *test
 	require.Equal(t, latest, *snapshot[0].LastUsedAt)
 }
 
+type capacityAccountRepo struct {
+	service.AccountRepository
+	rows map[int64]service.Account
+}
+
+func (r capacityAccountRepo) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	row := r.rows[id]
+	return &row, nil
+}
+
+func TestOpenAIFirstOutputSpilloverWithSchedulerLastUsed(t *testing.T) {
+	ctx := context.Background()
+	cache := newSchedulerCacheUnit(t)
+	sticky := NewGatewayCache(cache.rdb)
+	slots := NewConcurrencyCache(cache.rdb, 1, 30)
+	group := int64(9)
+	bucket := service.SchedulerBucket{GroupID: group, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle}
+	initial := time.Now().UTC().Truncate(time.Millisecond).Add(-time.Hour)
+	latest := initial.Add(time.Minute)
+	a := service.Account{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		Credentials: map[string]any{"base_url": "https://example.com", "api_key": "one"},
+		UpdatedAt:   initial, Concurrency: 1, GroupIDs: []int64{group}, Status: service.StatusActive, Schedulable: true}
+	b := a
+	b.ID = 2
+	b.Credentials = map[string]any{"base_url": "https://example.com", "api_key": "two"}
+	token, err := cache.CaptureBucketWriteToken(ctx, bucket)
+	require.NoError(t, err)
+	require.NoError(t, cache.SetSnapshot(ctx, bucket, token, []service.Account{a, b}))
+	require.NoError(t, cache.UpdateLastUsed(ctx, map[int64]time.Time{1: latest, 2: latest}))
+	require.NoError(t, sticky.SetSessionAccountID(ctx, group, "openai:session", 1, time.Minute))
+	ok, err := slots.AcquireAccountSlot(ctx, 1, 1, "active")
+	require.NoError(t, err)
+	require.True(t, ok)
+	for _, id := range []int64{1, 2} {
+		cached, err := cache.GetAccount(ctx, id)
+		require.NoError(t, err)
+		require.NotNil(t, cached)
+		require.Equal(t, initial, cached.UpdatedAt)
+		require.Equal(t, &latest, cached.LastUsedAt)
+	}
+	a.UpdatedAt, b.UpdatedAt = latest, latest
+	repo := capacityAccountRepo{rows: map[int64]service.Account{1: a, 2: b}}
+	snapshot := service.NewSchedulerSnapshotService(cache, nil, repo, nil, nil)
+	gateway := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, sticky, nil, snapshot, service.NewConcurrencyService(slots),
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	selectSlot := func() *service.AccountSelectionResult {
+		t.Helper()
+		request := service.WithRouterSlotDeadline(ctx, time.Now().Add(5*time.Second), false)
+		got, err := gateway.SelectAccountWithLoadAwareness(request, &group, "session", "gpt-4", nil)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		return got
+	}
+	first := selectSlot()
+	require.NotNil(t, first.WaitPlan)
+	require.NotNil(t, first.ReleaseFunc)
+	defer first.ReleaseFunc()
+	// No handler has incremented Redis waiting yet.
+	next := selectSlot()
+	require.True(t, next.Acquired && next.RouterCapacitySpillover && next.PreserveStickyBinding())
+	require.EqualValues(t, 2, next.Account.ID)
+	require.Equal(t, latest, next.Account.UpdatedAt)
+	next.ReleaseFunc()
+	bound, err := sticky.GetSessionAccountID(ctx, group, "openai:session")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, bound)
+
+	for _, change := range []func(*service.Account){
+		func(row *service.Account) { row.Concurrency++ },
+		func(row *service.Account) { factor := 2; row.LoadFactor = &factor },
+		func(row *service.Account) {
+			row.Credentials = map[string]any{"base_url": "https://example.com", "api_key": "rotated"}
+		},
+		func(row *service.Account) { row.GroupIDs = nil },
+		func(row *service.Account) { row.ProxyID = new(int64) },
+		func(row *service.Account) { row.Schedulable = false },
+	} {
+		stale := b
+		change(&stale)
+		require.NoError(t, cache.SetAccount(ctx, &stale))
+		got := selectSlot()
+		require.False(t, got.Acquired)
+		require.NotNil(t, got.WaitPlan)
+		require.EqualValues(t, 1, got.Account.ID)
+		count, err := slots.GetAccountConcurrency(ctx, 2)
+		require.NoError(t, err)
+		require.Zero(t, count)
+	}
+}
+
 func TestSchedulerCacheLastUsedSideKeyIsMonotonicAndRequiresAccount(t *testing.T) {
 	ctx := context.Background()
 	cache := newSchedulerCacheUnit(t)

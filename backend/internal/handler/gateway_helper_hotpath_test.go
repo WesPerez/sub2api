@@ -496,3 +496,75 @@ func TestSetClaudeCodeClientContext_ParsedRequestProbeWithoutSystemPrompt(t *tes
 	SetClaudeCodeClientContext(c2, nil, &service.ParsedRequest{Model: "claude-sonnet-4-5", MaxTokens: 64})
 	require.False(t, service.IsClaudeCodeClient(c2.Request.Context()))
 }
+
+func TestRouterQueueDoesNotCommitBeforeDispatch(t *testing.T) {
+	for _, slot := range []string{"account", "user"} {
+		t.Run(slot, func(t *testing.T) {
+			cache := &helperConcurrencyCacheStub{accountSeq: []bool{false, true}, userSeq: []bool{false, true}}
+			s := service.NewConcurrencyService(cache)
+			h := NewConcurrencyHelper(s, SSEPingFormatComment, time.Millisecond)
+			c, rec := newHelperTestContext(http.MethodPost, "/v1/responses")
+			end := time.Now().Add(2 * time.Second)
+			c.Request = c.Request.WithContext(service.WithRouterSlotDeadline(c.Request.Context(), end, false))
+			started := false
+			release, err := h.waitForSlotWithPingTimeout(c, slot, 7, 1, time.Second, true, &started, true)
+			require.NoError(t, err)
+			require.NotNil(t, release)
+			defer release()
+			require.False(t, started)
+			require.False(t, c.Writer.Written())
+			require.Empty(t, rec.Body.String())
+			var hints firstOutputHints
+			route := firstOutputRoute{key: 7, stage: '1'}
+			first, _ := hints.bind(c, c.Request.Context(), route, &service.Account{ID: 7}, end)
+			require.True(t, first.progress.SharedDeadline())
+			first.stopWatch()
+			close(first.done)
+		})
+	}
+}
+
+func TestRouterQueueTimeoutRemovesHead(t *testing.T) {
+	cache := &helperConcurrencyCacheStub{accountSeq: []bool{false, true}}
+	s := service.NewConcurrencyService(cache)
+	h := NewConcurrencyHelper(s, SSEPingFormatComment, time.Millisecond)
+	c, _ := newHelperTestContext(http.MethodPost, "/v1/responses")
+	ctx := service.WithRouterSlotDeadline(c.Request.Context(), time.Now().Add(time.Second), false)
+	c.Request = c.Request.WithContext(ctx)
+	started := false
+	release, err := h.AcquireAccountSlotWithWaitTimeout(c, 7, 1, 25*time.Millisecond, true, &started)
+	require.Error(t, err)
+	require.Nil(t, release)
+	require.False(t, c.Writer.Written())
+	release, ok, err := h.TryAcquireAccountSlot(ctx, 7, 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	release()
+}
+
+func TestRouterQueueHonorsDeadlineWithoutClientCancellation(t *testing.T) {
+	for _, slot := range []string{"account", "user"} {
+		t.Run(slot, func(t *testing.T) {
+			cache := &helperConcurrencyCacheStub{}
+			s := service.NewConcurrencyService(cache)
+			h := NewConcurrencyHelper(s, SSEPingFormatComment, time.Millisecond)
+			c, _ := newHelperTestContext(http.MethodPost, "/v1/responses")
+			ctx := service.WithRouterSlotDeadline(c.Request.Context(), time.Now().Add(25*time.Millisecond), false)
+			c.Request = c.Request.WithContext(ctx)
+			started := false
+			start := time.Now()
+			release, err := h.waitForSlotWithPingTimeout(c, slot, 7, 1, 2*time.Second, true, &started, true)
+			require.Error(t, err)
+			require.Nil(t, release)
+			require.Less(t, time.Since(start), time.Second)
+			require.NoError(t, ctx.Err())
+			require.False(t, c.Writer.Written())
+			cache.accountSeq = []bool{true}
+			fresh := service.WithRouterSlotDeadline(context.Background(), time.Now().Add(time.Second), true)
+			release, ok, err := h.TryAcquireAccountSlot(fresh, 7, 1)
+			require.NoError(t, err)
+			require.True(t, ok)
+			release()
+		})
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 )
@@ -246,8 +247,8 @@ func (s *OpenAIGatewayService) openAIFirstOutputTimeout(reasoningEffort string) 
 	return time.Duration(seconds) * time.Second
 }
 
-// newOpenAIFirstOutputTimeoutError records the timeout as an upstream attempt
-// and returns the failover error. proxyID/proxyName are supplied by the caller
+// newOpenAIFirstOutputTimeoutError records the timeout and applies the native
+// stream-timeout policy. proxyID/proxyName are supplied by the caller
 // because the same deadline is enforced over HTTP and WebSocket transports,
 // whose direct-route semantics differ (see opsUpstreamWSProxyAttribution).
 func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutError(
@@ -278,22 +279,40 @@ func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutError(
 		Kind: "first_output_timeout", Message: "OpenAI upstream produced no semantic output before the deadline",
 		Detail: fmt.Sprintf("phase=%s elapsed_ms=%d timeout_ms=%d", phase, elapsed.Milliseconds(), timeout.Milliseconds()),
 	})
-	if s.rateLimitService != nil {
+	// Do not score a provider outage when local admission consumed most
+	// of the shared window. Keep the timeout evidence and replay rules intact.
+	var scope GatewayFailureScope
+	if admission, ok := ctx.Value(routerSlotKey{}).(routerAdmission); ok &&
+		startTime.Sub(admission.started) >= admission.end.Sub(startTime) &&
+		timeout < s.openAIFirstOutputTimeout(reasoningEffort) {
+		scope = GatewayFailureScopeRequest
+	} else if s.rateLimitService != nil {
 		s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
 	}
 	return &UpstreamFailoverError{
-		StatusCode:      http.StatusGatewayTimeout,
+		Scope:      scope,
+		StatusCode: http.StatusGatewayTimeout, Reason: FirstOutputTimeoutReason,
 		ResponseBody:    []byte(`{"error":{"type":"first_output_timeout","message":"Upstream produced no output before the deadline"}}`),
 		ResponseHeaders: responseHeaders.Clone(), SafeToFailoverAfterWrite: true,
 	}
 }
 
+const FirstOutputTimeoutReason GatewayFailureReason = "first_output_timeout"
+
 type openAIFirstOutputHeaderGuard struct {
-	cancel  context.CancelFunc
-	release context.CancelFunc
-	timer   *time.Timer
-	fired   chan struct{}
-	once    sync.Once
+	cancel     context.CancelFunc
+	release    context.CancelFunc
+	timer      *time.Timer
+	mu         sync.Mutex
+	stopped    bool
+	timedOut   bool
+	once       sync.Once
+	stopClient func() bool
+}
+
+func detachUntilProgress(ctx context.Context) (context.Context, func() bool, context.CancelFunc) {
+	guarded, cancel := context.WithCancel(httputil.DetachUpstreamContext(ctx))
+	return guarded, context.AfterFunc(ctx, cancel), cancel
 }
 
 func newOpenAIFirstOutputHeaderGuard(
@@ -301,30 +320,36 @@ func newOpenAIFirstOutputHeaderGuard(
 	release context.CancelFunc,
 	deadline time.Time,
 ) (context.Context, *openAIFirstOutputHeaderGuard) {
-	guardedCtx, cancel := context.WithCancel(ctx)
-	guard := &openAIFirstOutputHeaderGuard{cancel: cancel, release: release, fired: make(chan struct{})}
+	guardedCtx, stop, cancel := detachUntilProgress(ctx)
+	guard := &openAIFirstOutputHeaderGuard{cancel: cancel, release: release}
+	guard.stopClient = stop
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
 		remaining = time.Nanosecond
 	}
 	guard.timer = time.AfterFunc(remaining, func() {
-		close(guard.fired)
-		cancel()
+		guard.mu.Lock()
+		defer guard.mu.Unlock()
+		if !guard.stopped {
+			guard.timedOut = true
+			cancel()
+		}
 	})
 	return guardedCtx, guard
 }
 
 func (g *openAIFirstOutputHeaderGuard) stopHeaderWait() bool {
-	if g.timer.Stop() {
-		return false
-	}
-	<-g.fired
-	return true
+	g.stopClient()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stopped = true
+	g.timer.Stop()
+	return g.timedOut
 }
 
 func (g *openAIFirstOutputHeaderGuard) close() {
 	g.once.Do(func() {
-		g.timer.Stop()
+		g.stopHeaderWait()
 		g.cancel()
 		g.release()
 	})

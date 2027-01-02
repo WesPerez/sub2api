@@ -739,6 +739,13 @@ func TestSanitizeOpenAICapacityShedErrorCodeForClient(t *testing.T) {
 		wantNotContain []string
 	}{
 		{
+			name:           "flat error removes retry hints at root",
+			payload:        `{"type":"error","code":"server_is_overloaded","message":"overloaded","headers":{"retry-after":"326","x-request-id":"req_flat"},"retry_after":326}`,
+			wantChanged:    true,
+			wantContain:    `"x-request-id":"req_flat"`,
+			wantNotContain: []string{`"retry-after"`, `"retry_after"`},
+		},
+		{
 			name:        "failed事件嵌套code改写",
 			payload:     `{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","message":"overloaded"}}}`,
 			wantChanged: true,

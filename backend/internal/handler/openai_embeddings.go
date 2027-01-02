@@ -134,9 +134,9 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 	embPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
 	c.Request = c.Request.WithContext(embPricingCtx)
 
-	for {
+	for firstSelection := true; ; firstSelection = false {
 		selection, _, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			c.Request.Context(),
+			service.WithOpenAITransientFallback(c.Request.Context(), firstSelection),
 			apiKey.GroupID,
 			"",
 			"",

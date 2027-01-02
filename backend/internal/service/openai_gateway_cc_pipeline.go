@@ -222,6 +222,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	bearerToken string,
 	userAgent string,
 	grokCacheIdentity string,
+	watches ...*convertedFirstOutput,
 ) (*http.Response, error) {
 	// DeepSeek thinking mode 要求历史 assistant 回传 reasoning_content。
 	// Responses→CC 回退在加密-only / 缺 reasoning item 且缓存未命中时会漏掉该
@@ -231,7 +232,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	// 百炼对 temperature ≥ 2 回 400 "'temperature' must be Float"（越界，文案
 	// 误导）；DeepSeek 系上游出站前钳进 [0, 1.99]。
 	body = clampDeepSeekChatTemperature(account, body)
-	// AI Studio rejects replayed tool calls without a Gemini thought signature.
+	// Supported Gemini Chat upstreams reject replayed calls without a signature.
 	body = ensureGeminiChatThoughtSignatures(account, body)
 	// Ollama Cloud 请求期定价预检（raw CC 出站）：未定价模型在任何上游 I/O 之前
 	// 显式 400，且 400 已由 helper 写出。非 failover 错误 ⇒ 不换号、不写账号处置。
@@ -239,6 +240,11 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		return nil, err
 	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+	var watch *convertedFirstOutput
+	if len(watches) > 0 && watches[0] != nil {
+		watch = watches[0]
+		upstreamCtx = watch.ctx
+	}
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 	releaseUpstreamCtx()
 	if err != nil {
@@ -292,6 +298,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	}
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
+		if stopErr := watch.finish(c, "response_headers", nil); stopErr != nil {
+			return nil, stopErr
+		}
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
 	return resp, nil
@@ -378,7 +387,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 
 	// 读间隔上限：上游返回 200 后挂住 SSE（不发数据也不断连）时结束读取，
 	// 与原生 Responses / Chat 流路径共用 gateway.stream_data_interval_timeout。
-	streamInterval := anthropicNativeStreamInterval(s.cfg)
+	streamInterval := s.responsesStreamIdleInterval(c)
 	if streamInterval <= 0 {
 		for scanner.Scan() {
 			if handleLine(scanner.Text()) {

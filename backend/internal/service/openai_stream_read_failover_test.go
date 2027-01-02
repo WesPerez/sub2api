@@ -192,11 +192,9 @@ func TestResponsesStreamReadErrorAfterOutputIsRecorded(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		passthrough bool
-		wantBody    string
 	}{
-		{"native", false, streamReadFailoverDelta + "event: error\n" +
-			`data: {"type":"error","sequence_number":0,"code":"upstream_http2_stream_error","message":"Upstream HTTP/2 stream failed","param":null}` + "\n\n"},
-		{"passthrough", true, streamReadFailoverDelta},
+		{"native", false},
+		{"passthrough", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := func(ctx context.Context) (*gin.Context, *httptest.ResponseRecorder, error) {
@@ -215,7 +213,19 @@ func TestResponsesStreamReadErrorAfterOutputIsRecorded(t *testing.T) {
 
 			c, rec, err := run(context.Background())
 			require.ErrorIs(t, err, errStreamReadFailoverHTTP2)
-			require.Equal(t, tc.wantBody, rec.Body.String(), "client bytes must not change")
+			var failoverErr *UpstreamFailoverError
+			require.False(t, errors.As(err, &failoverErr), "never replay after visible output")
+			body := rec.Body.String()
+			if tc.passthrough {
+				require.Equal(t, streamReadFailoverDelta, body, "passthrough must preserve upstream bytes")
+			} else {
+				assertOpenAISSEFrames(t, body, []string{"response.output_text.delta", "response.failed"})
+				failed := findSSEDataPayload(t, body, "response.failed")
+				require.Equal(t, streamReadFailoverDelta+"event: response.failed\ndata: "+failed.Raw+"\n\n", body)
+				require.Equal(t, "failed", failed.Get("response.status").String())
+				require.Equal(t, OpenAIUpstreamHTTP2StreamErrorCode, failed.Get("response.error.code").String())
+				require.Equal(t, "Upstream HTTP/2 stream failed", failed.Get("response.error.message").String())
+			}
 			events := streamReadFailoverEvents(c)
 			require.Len(t, events, 1)
 			require.Equal(t, openAIStreamFailedAfterOutputKind, events[0].Kind)

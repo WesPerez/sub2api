@@ -150,9 +150,9 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 	asPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
 	c.Request = c.Request.WithContext(asPricingCtx)
 
-	for {
+	for firstSelection := true; ; firstSelection = false {
 		selection, _, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			c.Request.Context(),
+			service.WithOpenAITransientFallback(c.Request.Context(), firstSelection),
 			apiKey.GroupID,
 			"",
 			sessionHash,

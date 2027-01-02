@@ -198,7 +198,7 @@ func TestOpenAIResponsesCompletedEventIsEmpty(t *testing.T) {
 		{
 			name: "reasoning only with reasoning usage",
 			data: `{"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"reasoning","id":"rs_1","encrypted_content":"enc"}],"usage":{"input_tokens":40,"output_tokens":9,"output_tokens_details":{"reasoning_tokens":9}}}}`,
-			want: true,
+			want: false,
 		},
 		{
 			name: "reasoning only with accumulated usage",
@@ -207,12 +207,17 @@ func TestOpenAIResponsesCompletedEventIsEmpty(t *testing.T) {
 				InputTokens:  40,
 				OutputTokens: 9,
 			},
-			want: true,
+			want: false,
 		},
 		{
 			name: "reasoning only with non-empty summary",
 			data: `{"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"thinking"}]}]}}`,
-			want: true,
+			want: false,
+		},
+		{
+			name: "encrypted reasoning without usage",
+			data: `{"type":"response.completed","response":{"output":[{"type":"reasoning","encrypted_content":"cipher"}]}}`,
+			want: false,
 		},
 		{
 			name: "empty output array with usage falls back to usage",
@@ -255,11 +260,7 @@ func TestOpenAIResponsesCompletedEventIsEmpty(t *testing.T) {
 	}
 }
 
-// TestOpenAIResponsesReasoningOnlyCompletedFailsOver verifies that a Responses
-// stream whose terminal output only holds reasoning items is treated as an
-// empty turn and failed over, even though usage reports reasoning tokens
-// (issue #8966).
-func TestOpenAIResponsesReasoningOnlyCompletedFailsOver(t *testing.T) {
+func TestOpenAIResponsesReasoningOnlyCompletedPreservesUsage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	upstream := &httpUpstreamRecorder{resp: &http.Response{
@@ -281,12 +282,12 @@ func TestOpenAIResponsesReasoningOnlyCompletedFailsOver(t *testing.T) {
 		"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}]
 	}`)
 
-	_, err := svc.Forward(context.Background(), c, account, body)
-	require.Error(t, err)
-	var failoverErr *UpstreamFailoverError
-	require.True(t, errors.As(err, &failoverErr), "reasoning-only completed must produce UpstreamFailoverError, got: %v", err)
-	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
-	require.Empty(t, recorder.Body.String(), "no empty success stream may reach the client")
+	result, err := svc.Forward(context.Background(), c, account, body)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.Usage)
+	require.Equal(t, 9, result.Usage.OutputTokens)
+	require.Contains(t, recorder.Body.String(), "response.completed")
 }
 
 // TestOpenAIResponsesReasoningWithMessageCompletedSucceeds ensures reasoning

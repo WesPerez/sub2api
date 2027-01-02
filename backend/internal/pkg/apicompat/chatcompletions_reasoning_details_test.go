@@ -10,6 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func encodeAnthropicThinking(block AnthropicContentBlock) string {
+	return AnthropicThinkingScope{}.encode(block)
+}
+
 func reasoningDetailJSON(block AnthropicContentBlock, index int) string {
 	return fmt.Sprintf(`{"type":"reasoning.encrypted","data":%q,"format":"anthropic-claude-v1","index":%d}`, encodeAnthropicThinking(block), index)
 }

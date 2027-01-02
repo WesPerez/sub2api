@@ -19,6 +19,12 @@ func TestResponsesProbeModelUnavailableIsInconclusive(t *testing.T) {
 		`{"error":{"type":"model_not_found","message":"Model codex-auto-review is not supported by any configured account in this group"}}`,
 		`{"error":{"code":"model_not_available"}}`,
 		`{"error":{"message":"The model missing does not exist"}}`,
+		`{"error":{"type":"invalid_request_error","message":"The model missing does not exist"}}`,
+		`{"error":{"code":"invalid_request_error","message":"Model not found: x"}}`,
+		`{"error":{"code":"upstream_error","type":"model_not_found"}}`,
+		`{"response":{"error":{"code":404,"message":"The model missing does not exist"}}}`,
+		`{"error":{"type":"upstream_error","code":"model_not_supported","param":"model"}}`,
+		`{"response":{"error":{"code":"model_unavailable"}}}`,
 	} {
 		require.False(t, responsesProbeVerdictIsConclusive(404, []byte(body)))
 		require.True(t, decideResponsesProbeSupport(404, []byte(body)))
@@ -39,6 +45,17 @@ func TestResponsesProbeModelUnavailableIsInconclusive(t *testing.T) {
 	require.True(t, responsesProbeVerdictIsConclusive(404, []byte("404 page not found")))
 	require.False(t, decideResponsesProbeSupport(404, []byte("404 page not found")))
 	require.False(t, decideResponsesProbeSupport(405, nil))
+}
+
+func TestResponsesProbeExplicitNonModelCodeTakesPrecedence(t *testing.T) {
+	for _, body := range []string{
+		`{"error":{"code":"invalid_request_error","message":"Route not found"}}`,
+		`{"error":{"code":"unsupported_model_parameter","param":"temperature"}}`,
+		`{"error":{"code":"route_not_found","type":"model_not_found"}}`,
+	} {
+		require.True(t, responsesProbeVerdictIsConclusive(404, []byte(body)), body)
+		require.False(t, decideResponsesProbeSupport(404, []byte(body)), body)
+	}
 }
 
 func TestSelectResponsesProbeModelPrefersGeneralTextModel(t *testing.T) {

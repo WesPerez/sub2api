@@ -369,13 +369,23 @@ func isResponsesProbeModelUnavailable(status int, body []byte) bool {
 	if status != http.StatusBadRequest && status != http.StatusNotFound {
 		return false
 	}
-	for _, path := range []string{"error.code", "error.type", "response.error.code", "response.error.type"} {
+	// Gateways also use generic error types as wrapper codes. Only a
+	// specific code (e.g. route_not_found) overrides the model evidence.
+	for _, path := range []string{"error.code", "response.error.code", "error.type", "response.error.type"} {
 		switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, path).String())) {
-		case "model_not_found", "model_not_available", "unsupported_model", "invalid_model":
+		case "", "invalid_request_error", "upstream_error", "400", "404":
+			continue
+		case "model_not_found", "model_not_available", "unsupported_model", "invalid_model",
+			"model_not_supported", "model_unavailable":
 			return true
+		default:
+			if strings.HasSuffix(path, ".code") {
+				return false
+			}
 		}
 	}
-	return isExplicitOpenAIModelAvailabilityMessage(extractUpstreamErrorMessage(body))
+	return isExplicitOpenAIModelAvailabilityMessage(extractUpstreamErrorMessage(body)) ||
+		isExplicitOpenAIModelAvailabilityMessage(gjson.GetBytes(body, "response.error.message").String())
 }
 
 // responsesProbeBodyHasFunctionCall 判断非流式 Responses 响应体的 output 数组里

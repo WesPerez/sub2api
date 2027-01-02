@@ -46,7 +46,8 @@ type bodyReadTimeout struct {
 }
 
 func (r *bodyReadTimeout) Read(p []byte) (int, error) {
-	err := r.controller.SetReadDeadline(time.Now().Add(r.timeout))
+	deadline := time.Now().Add(r.timeout)
+	err := r.controller.SetReadDeadline(deadline)
 	if err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return 0, err
 	}

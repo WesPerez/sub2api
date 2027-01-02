@@ -366,6 +366,11 @@ func TestHandleOpenAIUpstreamTransportError_PoolModeProxyAuthStillCoolsDown(t *t
 		errors.New(`Post "https://pool.example.test/v1/responses": socks connect tcp 10.0.0.1:1080->pool.example.test:443: username/password authentication failed`), false), &failover)
 	require.Len(t, repo.tempUnschedCalls, 1, "rejected proxy credentials are a local fault and must still cool the account down")
 	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
+	require.Equal(t, http.StatusBadGateway, failover.StatusCode)
+	require.True(t, failover.ShouldRetryNextAccount())
+	require.False(t, isOpenAIEndpointOutageFailover(failover))
+	require.False(t, svc.ObserveOpenAIEndpointOutage(account, failover))
+	require.Empty(t, svc.getOpenAIEndpointOutageCircuit().entries)
 }
 
 // context.DeadlineExceeded is NOT special-cased — a slow upstream is worth failing over.

@@ -135,6 +135,12 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		}
 		return false
 	}
+	if account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey && isOpenAISessionBindingInvalidated(statusCode, responseBody) {
+		return false
+	}
+	if account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey && isOpenAIUnauthorizedClientError(statusCode, responseBody) {
+		return false
+	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
@@ -219,13 +225,15 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		if len(canonicalModel) > 0 {
 			model = canonicalModel[0]
 		}
-		decision := s.recordOpenAIAccountModelTransientFailure(account, model, time.Now())
+		delay, _ := parseUpstreamRetryAfterDelay(headers, responseBody)
+		decision := s.getOpenAIAccountModelTransientState().recordUpstreamFailure(account.ID, model, time.Now(), statusCode >= 500, delay)
 		if decision.FailureStreak > 0 {
 			slog.Warn("openai_model_transient_state",
 				"account_id", account.ID,
 				"model", openAIAccountModelTransientModel(model),
 				"failure_streak", decision.FailureStreak,
 				"cooldown_ms", decision.Cooldown.Milliseconds(),
+				"upstream_wait_ms", delay.Milliseconds(),
 				"block_scope", "account_model",
 			)
 		}
@@ -505,7 +513,7 @@ func (s *OpenAIGatewayService) openAIAccountModelTransientRemaining(account *Acc
 		return 0
 	}
 	canonicalModel := canonicalOpenAIAccountSchedulingModel(account, requestedModel)
-	return s.openAIAccountModelTransientRemainingByKey(account.ID, openAIAccountModelTransientModel(canonicalModel), time.Now())
+	return s.getOpenAIAccountModelTransientState().remaining(account.ID, canonicalModel, time.Now())
 }
 
 func (s *OpenAIGatewayService) openAIAccountModelTransientRemainingByKey(accountID int64, modelKey string, now time.Time) time.Duration {
@@ -516,7 +524,7 @@ func (s *OpenAIGatewayService) openAIAccountModelTransientRemainingByKey(account
 	if state == nil {
 		return 0
 	}
-	return state.remaining(accountID, modelKey, now)
+	return state.active(accountID, modelKey, now).retryDelay(now)
 }
 
 func accountPersistedSchedulingCooldownActive(account *Account) bool {
@@ -596,7 +604,11 @@ func (s *OpenAIGatewayService) clearOpenAIAccountRuntimeBlockIfUnchanged(account
 // are left alone. This is fail-open if a DB write failed or the snapshot has
 // not caught up yet: empty cooldown fields drop the local account-level block.
 func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Account, requestedModel string) bool {
-	if s == nil {
+	return s.accountBlockedForSelection(context.Background(), account, requestedModel)
+}
+
+func (s *OpenAIGatewayService) accountBlockedForSelection(ctx context.Context, account *Account, requestedModel string) bool {
+	if s == nil || account == nil {
 		return false
 	}
 	snapshot := s.peekOpenAIAccountRuntimeBlock(account)
@@ -606,7 +618,27 @@ func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Acc
 		}
 		s.clearOpenAIAccountRuntimeBlockIfUnchanged(account.ID, snapshot)
 	}
-	return s.isOpenAIAccountModelRuntimeBlocked(account, requestedModel)
+	pass, _ := ctx.Value(openAITransientPassKey{}).(*openAITransientPass)
+	if pass == nil {
+		return s.isOpenAIAccountModelRuntimeBlocked(account, requestedModel)
+	}
+	if account.ID == pass.skipID {
+		return true
+	}
+	model := canonicalOpenAIAccountSchedulingModel(account, requestedModel)
+	now := time.Now()
+	entry := s.getOpenAIAccountModelTransientState().active(account.ID, model, now)
+	if entry.blockUntil.IsZero() {
+		return false
+	}
+	if account.Platform != PlatformOpenAI || account.Type != AccountTypeAPIKey || entry.retryDelay(now) > 0 {
+		return true
+	}
+	if !pass.fallback {
+		pass.seen.Store(true)
+		return true
+	}
+	return false
 }
 
 func (s *OpenAIGatewayService) recordOpenAIOAuth429() {

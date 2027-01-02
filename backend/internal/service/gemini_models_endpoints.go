@@ -332,7 +332,7 @@ func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context
 		if apiKey == "" {
 			return nil, errors.New("gemini api_key not configured")
 		}
-		req.Header.Set("x-goog-api-key", apiKey)
+		setGeminiAPIKeyHeaders(req, apiKey, account.geminiUserAgent())
 	case AccountTypeOAuth:
 		if s.tokenProvider == nil {
 			return nil, errors.New("gemini token provider not configured")

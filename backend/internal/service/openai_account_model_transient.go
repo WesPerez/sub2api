@@ -36,7 +36,18 @@ type openAIAccountModelTransientEntry struct {
 	lastFailure   time.Time
 	blockUntil    time.Time
 	lastTouched   time.Time
+	// Only ordinary 5xx cooldowns may be relaxed. A concurrent failure must
+	// never shorten an explicit provider delay or a non-5xx block.
+	hardUntil     time.Time
+	providerUntil time.Time
+	probe         *openAIModelProbe
+	nextProbe     time.Time
 }
+
+// A unique lease prevents late releases from clearing a newer probe.
+type openAIModelProbe struct{ started time.Time }
+
+const openAIModelProbeInterval = time.Second
 
 type openAIAccountModelTransientDecision struct {
 	FailureStreak int
@@ -77,6 +88,10 @@ func openAIAccountModelTransientKey(accountID int64, model string) (openAIAccoun
 }
 
 func (s *openAIAccountModelTransientState) recordFailure(accountID int64, model string, now time.Time) openAIAccountModelTransientDecision {
+	return s.recordUpstreamFailure(accountID, model, now, false, 0)
+}
+
+func (s *openAIAccountModelTransientState) recordUpstreamFailure(accountID int64, model string, now time.Time, soft bool, retryAfter time.Duration) openAIAccountModelTransientDecision {
 	key, ok := openAIAccountModelTransientKey(accountID, model)
 	if s == nil || !ok {
 		return openAIAccountModelTransientDecision{}
@@ -96,13 +111,17 @@ func (s *openAIAccountModelTransientState) recordFailure(accountID int64, model 
 
 	entry, exists := s.entries[key]
 	if !exists {
-		s.evictOldestLocked()
+		if !s.evictOldestLocked(now) {
+			return openAIAccountModelTransientDecision{}
+		}
 	}
-	// The streak is cleared by recordSuccess. Only drop it here when the entry
-	// is stale beyond the TTL, or when the clock moved backwards.
-	if !exists || entry.lastFailure.IsZero() || now.Sub(entry.lastFailure) > openAIModelTransientStreakTTL || now.Before(entry.lastFailure) {
+	// Concurrent reports can arrive out of timestamp order. Reset only the
+	// streak on expiry, leaving any longer explicit wait and live lease intact.
+	if now.Before(entry.lastFailure) {
+		now = entry.lastFailure
+	}
+	if now.Sub(entry.lastFailure) > openAIModelTransientStreakTTL {
 		entry.failureStreak = 0
-		entry.blockUntil = time.Time{}
 	}
 	entry.failureStreak++
 	entry.lastFailure = now
@@ -115,10 +134,23 @@ func (s *openAIAccountModelTransientState) recordFailure(accountID int64, model 
 	case entry.failureStreak == 2:
 		cooldown = openAIModelTransientShortCooldown
 	}
+	// Respect an explicit provider wait even on the first failure.
+	if retryAfter > 0 && now.Add(retryAfter).After(entry.providerUntil) {
+		entry.providerUntil = now.Add(retryAfter)
+	}
+	if entry.providerUntil.After(entry.hardUntil) {
+		entry.hardUntil = entry.providerUntil
+	}
+	if !soft && cooldown > 0 && now.Add(cooldown).After(entry.hardUntil) {
+		entry.hardUntil = now.Add(cooldown)
+	}
+	entry.blockUntil = time.Time{}
 	if cooldown > 0 {
 		entry.blockUntil = now.Add(cooldown)
-	} else {
-		entry.blockUntil = time.Time{}
+	}
+	if entry.hardUntil.After(now) && entry.hardUntil.After(entry.blockUntil) {
+		entry.blockUntil = entry.hardUntil
+		cooldown = entry.blockUntil.Sub(now)
 	}
 	s.entries[key] = entry
 	return openAIAccountModelTransientDecision{
@@ -134,8 +166,18 @@ func (s *openAIAccountModelTransientState) recordSuccess(accountID int64, model 
 		return
 	}
 	s.mu.Lock()
-	delete(s.entries, key)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	// A successful parallel request clears the local preference, but cannot
+	// revoke a provider deadline or release another request's slot.
+	entry := s.entries[key]
+	if entry.probe == nil && !time.Now().Before(entry.providerUntil) {
+		delete(s.entries, key)
+		return
+	}
+	entry.failureStreak = 0
+	entry.blockUntil = entry.providerUntil
+	entry.hardUntil = entry.providerUntil
+	s.entries[key] = entry
 }
 
 func (s *openAIAccountModelTransientState) isBlocked(accountID int64, model string, now time.Time) bool {
@@ -143,30 +185,84 @@ func (s *openAIAccountModelTransientState) isBlocked(accountID int64, model stri
 }
 
 func (s *openAIAccountModelTransientState) remaining(accountID int64, model string, now time.Time) time.Duration {
-	key, ok := openAIAccountModelTransientKey(accountID, model)
-	if s == nil || !ok {
+	entry := s.active(accountID, model, now)
+	if entry.blockUntil.IsZero() {
 		return 0
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
+	return max(0, entry.blockUntil.Sub(now))
+}
 
+func (s *openAIAccountModelTransientState) active(accountID int64, model string, now time.Time) openAIAccountModelTransientEntry {
+	key, ok := openAIAccountModelTransientKey(accountID, model)
+	if s == nil || !ok {
+		return openAIAccountModelTransientEntry{}
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, exists := s.entries[key]
 	if !exists {
-		return 0
+		return openAIAccountModelTransientEntry{}
 	}
-	if !entry.lastFailure.IsZero() && now.Sub(entry.lastFailure) > openAIModelTransientStreakTTL {
+	if now.Sub(entry.lastFailure) > openAIModelTransientStreakTTL && !now.Before(entry.providerUntil) && entry.probe == nil {
 		delete(s.entries, key)
-		return 0
+		return openAIAccountModelTransientEntry{}
 	}
 	entry.lastTouched = now
 	s.entries[key] = entry
-	if entry.blockUntil.IsZero() || !now.Before(entry.blockUntil) {
+	if !now.Before(entry.blockUntil) {
+		return openAIAccountModelTransientEntry{}
+	}
+	return entry
+}
+
+// A preference is not a Retry-After instruction. While a probe is running
+// callers may recheck availability after a short interval.
+func (e openAIAccountModelTransientEntry) retryDelay(now time.Time) time.Duration {
+	if !now.Before(e.blockUntil) {
 		return 0
 	}
-	return entry.blockUntil.Sub(now)
+	delay := max(e.hardUntil.Sub(now), e.nextProbe.Sub(now), 0)
+	if e.probe != nil {
+		delay = max(delay, openAIModelProbeInterval)
+	}
+	return min(delay, e.blockUntil.Sub(now))
+}
+
+// Reserve only after normal eligibility, DB checks and slot admission. The
+// selection owns this reservation for exactly the lifetime of the slot.
+func (s *openAIAccountModelTransientState) reserveProbe(accountID int64, model string, now time.Time) (func(), bool) {
+	key, ok := openAIAccountModelTransientKey(accountID, model)
+	if !ok || s == nil {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.entries[key]
+	if !now.Before(entry.blockUntil) {
+		// A concurrent success or cooldown expiry restored a normal slot.
+		return nil, true
+	}
+	if entry.retryDelay(now) > 0 {
+		return nil, false
+	}
+	probe := &openAIModelProbe{started: now}
+	entry.probe = probe
+	entry.nextProbe = probe.started.Add(openAIModelProbeInterval)
+	s.entries[key] = entry
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if current := s.entries[key]; current.probe == probe {
+			current.probe = nil
+			s.entries[key] = current
+		}
+	}, true
 }
 
 func (s *openAIAccountModelTransientState) size() int {
@@ -178,14 +274,17 @@ func (s *openAIAccountModelTransientState) size() int {
 	return len(s.entries)
 }
 
-func (s *openAIAccountModelTransientState) evictOldestLocked() {
+func (s *openAIAccountModelTransientState) evictOldestLocked(now time.Time) bool {
 	if len(s.entries) < s.maxEntries {
-		return
+		return true
 	}
 	var oldestKey openAIAccountModelKey
 	var oldestTime time.Time
 	found := false
 	for key, entry := range s.entries {
+		if entry.probe != nil || now.Before(entry.providerUntil) {
+			continue
+		}
 		if !found || entry.lastTouched.Before(oldestTime) {
 			oldestKey = key
 			oldestTime = entry.lastTouched
@@ -195,4 +294,5 @@ func (s *openAIAccountModelTransientState) evictOldestLocked() {
 	if found {
 		delete(s.entries, oldestKey)
 	}
+	return found
 }

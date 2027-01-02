@@ -56,12 +56,17 @@ func (u *blockingOpenAIResponseHeaderUpstream) DoWithTLS(req *http.Request, _ st
 func TestOpenAIForwardFirstOutputTimeoutIncludesResponseHeaderWait(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	upstream := &blockingOpenAIResponseHeaderUpstream{canceled: make(chan struct{})}
+	repo := &gatewayForwardErrorPolicyRepoStub{}
+	settings := NewSettingService(&fakeSettingRepo{vals: map[string]string{
+		SettingKeyStreamTimeoutSettings: `{"enabled":true,"action":"temp_unsched","temp_unsched_minutes":1,"threshold_count":1,"threshold_window_minutes":1}`,
+	}}, nil)
 	svc := &OpenAIGatewayService{
 		cfg: &config.Config{Gateway: config.GatewayConfig{
 			OpenAIFirstOutputTimeoutSeconds: 1,
 			MaxLineSize:                     defaultMaxLineSize,
 		}},
-		httpUpstream: upstream,
+		httpUpstream:     upstream,
+		rateLimitService: &RateLimitService{accountRepo: repo, settingService: settings},
 	}
 	body := []byte(`{"model":"gpt-5.5","stream":true,"reasoning":{"effort":"low"},"input":"hello"}`)
 	rec := httptest.NewRecorder()
@@ -80,6 +85,9 @@ func TestOpenAIForwardFirstOutputTimeoutIncludesResponseHeaderWait(t *testing.T)
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
 	require.Equal(t, http.StatusGatewayTimeout, failoverErr.StatusCode)
+	require.False(t, failoverErr.RequestScopedTransient)
+	require.True(t, failoverErr.ShouldReportAccountScheduleFailure())
+	require.Equal(t, 1, repo.tempCalls, "first-output timeout uses the configured native timeout policy")
 	require.Contains(t, string(failoverErr.ResponseBody), "first_output_timeout")
 	require.True(t, failoverErr.SafeToFailoverAfterWrite)
 	require.Less(t, time.Since(started), 1300*time.Millisecond)
@@ -89,6 +97,20 @@ func TestOpenAIForwardFirstOutputTimeoutIncludesResponseHeaderWait(t *testing.T)
 	default:
 		t.Fatal("response-header timeout did not cancel the upstream request context")
 	}
+}
+
+func TestOpenAIFirstOutputTimeoutUsesDisabledNativePolicyByDefault(t *testing.T) {
+	repo := &gatewayForwardErrorPolicyRepoStub{}
+	settings := NewSettingService(&fakeSettingRepo{}, nil)
+	svc := &OpenAIGatewayService{
+		cfg:              &config.Config{},
+		rateLimitService: &RateLimitService{accountRepo: repo, settingService: settings},
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	failure := svc.newOpenAIFirstOutputTimeoutError(context.Background(), c,
+		&Account{ID: 1, Platform: PlatformOpenAI}, nil, "", time.Now(), "model", "", time.Second, "semantic_output", nil)
+	require.True(t, failure.ShouldReportAccountScheduleFailure())
+	require.Zero(t, repo.tempCalls, "native stream-timeout handling is disabled by default")
 }
 
 func TestOpenAINativeFirstOutputTimeoutDisabledPreservesSynchronousStream(t *testing.T) {
@@ -192,6 +214,13 @@ func TestOpenAIFirstOutputTimeoutForReasoningEffort(t *testing.T) {
 	require.Equal(t, 300*time.Second, svc.openAIFirstOutputTimeout("xhigh"))
 	require.Equal(t, 300*time.Second, svc.openAIFirstOutputTimeout("max"))
 	require.Equal(t, 300*time.Second, svc.openAIFirstOutputTimeout("persistent"))
+
+	svc.cfg.Gateway = config.GatewayConfig{
+		OpenAIFirstOutputTimeoutSeconds:           30,
+		OpenAIHighEffortFirstOutputTimeoutSeconds: 0,
+	}
+	require.Equal(t, 30*time.Second, svc.openAIFirstOutputTimeout("high"))
+	require.Equal(t, 30*time.Second, svc.openAIFirstOutputTimeout("xhigh"))
 }
 
 func TestOpenAIFirstOutputStageDefaultLimitIsIndependentFromScannerLimit(t *testing.T) {
@@ -447,7 +476,7 @@ func TestOpenAINativeFirstOutputTimeoutWaitsForCompleteSemanticEvent(t *testing.
 	suffix := `"}`
 	line := prefix + strings.Repeat("x", lineSize-len(prefix)-len(suffix)) + suffix
 	require.Len(t, line, lineSize)
-	assertOpenAINativeLargeOpenEventTimesOutWithoutLeak(t, line)
+	assertOpenAINativeLargeOpenEventTimesOutWithoutLeak(t, line, false)
 }
 
 func TestOpenAINativeFirstOutputTimeoutDoesNotLeakLargePreambleEvent(t *testing.T) {
@@ -456,10 +485,10 @@ func TestOpenAINativeFirstOutputTimeoutDoesNotLeakLargePreambleEvent(t *testing.
 	suffix := `"}}`
 	line := prefix + strings.Repeat("x", lineSize-len(prefix)-len(suffix)) + suffix
 	require.Len(t, line, lineSize)
-	assertOpenAINativeLargeOpenEventTimesOutWithoutLeak(t, line)
+	assertOpenAINativeLargeOpenEventTimesOutWithoutLeak(t, line, true)
 }
 
-func assertOpenAINativeLargeOpenEventTimesOutWithoutLeak(t *testing.T, line string) {
+func assertOpenAINativeLargeOpenEventTimesOutWithoutLeak(t *testing.T, line string, quiet bool) {
 	t.Helper()
 	cfg := &config.Config{Gateway: config.GatewayConfig{
 		OpenAIFirstOutputTimeoutSeconds: 1,
@@ -490,10 +519,15 @@ func assertOpenAINativeLargeOpenEventTimesOutWithoutLeak(t *testing.T, line stri
 	_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI}, time.Now(), "model", "model")
 
 	var failoverErr *UpstreamFailoverError
-	require.ErrorAs(t, err, &failoverErr)
-	require.Equal(t, http.StatusGatewayTimeout, failoverErr.StatusCode)
-	require.Contains(t, string(failoverErr.ResponseBody), "first_output_timeout")
-	require.True(t, failoverErr.SafeToFailoverAfterWrite)
+	if quiet {
+		require.ErrorAs(t, err, &failoverErr)
+		require.Equal(t, http.StatusGatewayTimeout, failoverErr.StatusCode)
+		require.Contains(t, string(failoverErr.ResponseBody), "first_output_timeout")
+		require.True(t, failoverErr.SafeToFailoverAfterWrite)
+	} else {
+		require.ErrorContains(t, err, "incomplete event after upstream progress")
+		require.False(t, errors.As(err, &failoverErr), "a partially received result must never authorize another POST")
+	}
 	require.NotContains(t, rec.Body.String(), "data:", "attempt JSON must remain private before the SSE boundary")
 	require.NotContains(t, rec.Body.String(), `"type"`, "attempt JSON must remain private before the SSE boundary")
 	for _, outputLine := range strings.Split(strings.TrimSpace(rec.Body.String()), "\n") {
@@ -796,5 +830,154 @@ func TestOpenAINativeFirstOutputFailoverKeepsAttemptHeadersPrivateAfterKeepalive
 	case <-firstWriterDone:
 	case <-time.After(time.Second):
 		t.Fatal("first account writer did not exit after timeout")
+	}
+}
+
+// A slow HTTP error body must not bypass the first-output deadline after headers.
+func TestOpenAINativeCancelBeforeOutputClosesReader(t *testing.T) {
+	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{
+		OpenAIFirstOutputTimeoutSeconds: 60, MaxLineSize: defaultMaxLineSize,
+	}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
+	body := &firstOutputCloseTrackingBody{ReadCloser: pr, closed: make(chan struct{})}
+	c, rec := newFirstOutputTestContext(nil)
+	time.AfterFunc(20*time.Millisecond, cancel)
+	_, err := svc.handleStreamingResponse(ctx, &http.Response{StatusCode: 200, Header: http.Header{}, Body: body}, c,
+		&Account{ID: 1, Platform: PlatformOpenAI}, time.Now(), "model", "model")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, rec.Body.String())
+	select {
+	case <-body.closed:
+	default:
+		t.Fatal("canceled stream reader still open")
+	}
+}
+
+func newFirstOutputTestContext(body []byte) (*gin.Context, *httptest.ResponseRecorder) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	return c, rec
+}
+
+type firstOutputUncooperativeRead struct {
+	started   chan struct{}
+	release   chan struct{}
+	closed    chan struct{}
+	returned  chan struct{}
+	readOnce  sync.Once
+	closeOnce sync.Once
+}
+
+func (b *firstOutputUncooperativeRead) Read([]byte) (int, error) {
+	b.readOnce.Do(func() { close(b.started) })
+	<-b.release
+	close(b.returned)
+	return 0, io.EOF
+}
+func (b *firstOutputUncooperativeRead) Close() error {
+	b.closeOnce.Do(func() { close(b.closed) })
+	return nil
+}
+
+func TestOpenAIFirstOutputTeardownDoesNotAwaitUncooperativeScanner(t *testing.T) {
+	for _, clientCancel := range []bool{false, true} {
+		t.Run(map[bool]string{false: "timeout", true: "client_cancel"}[clientCancel], func(t *testing.T) {
+			body := &firstOutputUncooperativeRead{started: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{}), returned: make(chan struct{})}
+			defer func() {
+				close(body.release)
+				select {
+				case <-body.returned:
+				case <-time.After(time.Second):
+					t.Error("reader did not finish after release")
+				}
+			}()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c, rec := newFirstOutputTestContext(nil)
+			cfg := &config.Config{Gateway: config.GatewayConfig{OpenAIFirstOutputTimeoutSeconds: 1}}
+			svc := &OpenAIGatewayService{cfg: cfg}
+			done := make(chan error, 1)
+			startTime := time.Now()
+			if !clientCancel {
+				startTime = startTime.Add(-900 * time.Millisecond)
+			}
+			go func() {
+				_, err := svc.handleStreamingResponse(ctx, &http.Response{StatusCode: 200, Header: http.Header{}, Body: body}, c, &Account{ID: 1, Platform: PlatformOpenAI}, startTime, "model", "model")
+				done <- err
+			}()
+			<-body.started
+			if clientCancel {
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if clientCancel {
+					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					var failure *UpstreamFailoverError
+					require.ErrorAs(t, err, &failure)
+					require.Equal(t, http.StatusGatewayTimeout, failure.StatusCode)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("handler waited for scanner after canceling attempt")
+			}
+			select {
+			case <-body.closed:
+			default:
+				t.Fatal("upstream body not closed")
+			}
+			require.Empty(t, rec.Body.String())
+		})
+	}
+}
+
+func TestOpenAIFirstOutputHeaderGuardConcurrentStopAndClose(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		_, guard := newOpenAIFirstOutputHeaderGuard(context.Background(), func() {}, time.Now().Add(time.Hour))
+		done := make(chan struct{})
+		go func() { guard.close(); close(done) }()
+		require.False(t, guard.stopHeaderWait())
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("guard stop/close deadlocked")
+		}
+	}
+}
+
+func TestOpenAIFirstOutputAdmissionDoesNotPenalizeEndpoint(t *testing.T) {
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	svc.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 30
+	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	start := time.Now()
+	for _, tc := range []struct {
+		name            string
+		wait, remaining time.Duration
+		penalize        bool
+	}{
+		{"short admission", time.Second, 29 * time.Second, true},
+		{"long admission", 28 * time.Second, 2 * time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx := context.WithValue(context.Background(), routerSlotKey{}, routerAdmission{started: start.Add(-tc.wait), end: start.Add(tc.remaining)})
+			first := &RouterFirstOutput{}
+			first.SetDeadline(start.Add(tc.remaining))
+			ctx = first.Bind(ctx)
+			limit, _ := svc.firstOutputWindow(ctx, start, "")
+			err := svc.newOpenAIFirstOutputTimeoutError(ctx, c, account, nil, "", start, "gpt-4", "", limit, "response_headers", nil)
+			require.True(t, err.ShouldRetryNextAccount())
+			require.Equal(t, tc.penalize, err.ShouldReportAccountScheduleFailure())
+			_, _, eligible := classifyOpenAIAPIKeyHealthFailure(err)
+			require.Equal(t, tc.penalize, eligible)
+			if !tc.penalize {
+				for range 4 {
+					require.False(t, svc.ObserveOpenAIEndpointOutage(account, err))
+				}
+			}
+		})
 	}
 }

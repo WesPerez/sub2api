@@ -1507,7 +1507,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			}
 			// Send SSE comment as keepalive
 			writeStreamHeaders()
-			n, err := fmt.Fprint(c.Writer, ":\n\n")
+			n, err := writeOpenAIStreamKeepalive(c.Writer, []byte(":\n\n"))
 			recordOpenAIStreamKeepaliveBytes(c, n)
 			if err != nil {
 				logger.L().Info("openai chat_completions stream: client disconnected during keepalive",

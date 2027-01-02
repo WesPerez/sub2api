@@ -114,6 +114,26 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 // metadataUserID: 用于客户端亲和调度，从中提取客户端 ID
 // sub2apiUserID: 系统用户 ID，用于二维亲和调度
 func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*AccountSelectionResult, error) {
+	// Keep all hard exclusions and the existing group/capability checks on
+	// every pass. Only retry a pass on a definitive lack of candidates.
+	if hint, ok := ctx.Value(openAIAccountPreferenceKey{}).(OpenAIAccountPreference); ok {
+		base := context.WithValue(ctx, openAIAccountPreferenceKey{}, false)
+		avoid := hint.excluding(excludedIDs)
+		base, preferred := s.preferUntriedEndpoints(base, groupID, requestedModel, avoid)
+		for _, ids := range []map[int64]struct{}{preferred, avoid} {
+			if len(ids) == len(excludedIDs) {
+				continue
+			}
+			sel, err := s.SelectAccountWithLoadAwareness(base, groupID, sessionHash, requestedModel, ids, metadataUserID, sub2apiUserID)
+			if ctx.Err() != nil || !errors.Is(err, ErrNoAvailableAccounts) {
+				return sel, err
+			}
+			if len(ids) == len(avoid) {
+				break
+			}
+		}
+		ctx = base
+	}
 	// 调试日志：记录调度入口参数
 	excludedIDsList := make([]int64, 0, len(excludedIDs))
 	for id := range excludedIDs {
@@ -1090,6 +1110,9 @@ func (s *GatewayService) resolvePlatform(ctx context.Context, groupID *int64, gr
 }
 
 func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, bool, error) {
+	if list, ok := ctx.Value(endpointCandidatesKey{derefGroupID(groupID), platform, hasForcePlatform}).(endpointCandidates); ok {
+		return list.accounts, list.mixed, ctx.Err()
+	}
 	// composite account_pool：跨候选平台逐平台查询合并去重（镜像 OpenAI 族
 	// listSchedulableAccountsForCompositePool）。池请求不走 composite 哨兵平台的
 	// snapshot/repo 查询（该桶不存在）；池请求不做混合调度展开，候选平台各自的

@@ -113,7 +113,7 @@ func newFirstOutputSwitchLimitHandler(t *testing.T, maxSwitches int, upstream se
 func newFirstOutputSwitchLimitContext(t *testing.T) (*gin.Context, *httptest.ResponseRecorder) {
 	t.Helper()
 	groupID := int64(4244)
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.1","input":"hello","stream":true}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.1","input":"hello","stream":true,"store":false}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -166,4 +166,18 @@ func TestOpenAIFirstOutputSwitchLimitTwoSwitchesExhaustsAfterThirdTimeout(t *tes
 	require.Equal(t, http.StatusBadGateway, rec.Code)
 	require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
 	require.Equal(t, "Upstream service temporarily unavailable", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
+}
+
+func TestOpenAIFirstOutputSwitchLimitSharedWithEmptyCompletion(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIFirstOutputTimeoutMaxSwitches = 2
+	timeout := &service.UpstreamFailoverError{Reason: service.FirstOutputTimeoutReason, SafeToFailoverAfterWrite: true}
+	empty := &service.UpstreamFailoverError{Reason: service.EmptyResponsesCompletedReason}
+	count := 0
+	require.False(t, openAIFirstOutputFailoverExhausted(cfg, empty, &count))
+	require.False(t, openAIFirstOutputFailoverExhausted(cfg, timeout, &count))
+	require.True(t, openAIFirstOutputFailoverExhausted(cfg, empty, &count))
+	require.True(t, openAIFirstOutputFailoverExhausted(cfg, timeout, &count))
+	require.Equal(t, 2, count)
+	require.False(t, empty.SafeToFailoverAfterWrite)
 }

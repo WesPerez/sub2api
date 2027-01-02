@@ -610,7 +610,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 				return nil, "", err
 			}
 			upstreamReq.Header.Set("Content-Type", "application/json")
-			upstreamReq.Header.Set("x-goog-api-key", apiKey)
+			setGeminiAPIKeyHeaders(upstreamReq, apiKey, account.geminiUserAgent())
 			return upstreamReq, "x-request-id", nil
 		}
 		requestIDHeader = "x-request-id"
@@ -1051,6 +1051,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			upstreamResponseModelObserverFromContext(c).ObserveGemini(collectedBytes)
 			observeGeminiImageOutputs(c, collectedBytes)
 			claudeResp, usageObj2 := convertGeminiToClaudeMessage(collected, originalModel, collectedBytes, false)
+			markGeminiSafetyRefusal(c, geminiCompatFinishReason(collected, ""), false)
 			c.JSON(http.StatusOK, claudeResp)
 			usage = usageObj2
 			if usageObj != nil && (usageObj.InputTokens > 0 || usageObj.OutputTokens > 0) {
@@ -1188,7 +1189,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 				return nil, "", err
 			}
 			upstreamReq.Header.Set("Content-Type", "application/json")
-			upstreamReq.Header.Set("x-goog-api-key", apiKey)
+			setGeminiAPIKeyHeaders(upstreamReq, apiKey, account.geminiUserAgent())
 			return upstreamReq, "x-request-id", nil
 		}
 		requestIDHeader = "x-request-id"
@@ -2217,6 +2218,7 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
 	}
 
 	claudeResp, usage := convertGeminiToClaudeMessage(geminiResp, originalModel, unwrappedBody, false)
+	markGeminiSafetyRefusal(c, geminiCompatFinishReason(geminiResp, ""), false)
 	c.JSON(http.StatusOK, claudeResp)
 
 	return usage, nil
@@ -2370,9 +2372,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			continue
 		}
 
-		if fr := extractGeminiFinishReason(geminiResp); fr != "" {
-			finishReason = fr
-		}
+		finishReason = geminiCompatFinishReason(geminiResp, finishReason)
 		grounding.Observe(geminiResp)
 
 		parts := extractGeminiParts(geminiResp)
@@ -2603,9 +2603,10 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	}
 
 	stopReason := mapGeminiFinishReasonToClaudeStopReason(finishReason)
-	if sawToolUse {
+	if sawToolUse && stopReason != "refusal" {
 		stopReason = "tool_use"
 	}
+	markGeminiSafetyRefusal(c, finishReason, true)
 
 	usageObj := map[string]any{
 		"output_tokens": usage.OutputTokens,
@@ -2694,7 +2695,26 @@ func unwrapIfNeeded(isOAuth bool, raw []byte) []byte {
 }
 
 func collectGeminiSSE(cfg *config.Config, body io.Reader, isOAuth bool) (map[string]any, *ClaudeUsage, error) {
-	collected, usage, _, err := collectGeminiSSEObserved(cfg, body, isOAuth, nil)
+	// Compatibility converters use the last chunk with parts. A separate
+	// safety terminal must still take precedence over that partial output.
+	var refusal string
+	collected, usage, _, err := collectGeminiSSEObserved(cfg, body, isOAuth, func(raw []byte) {
+		if sig, ok := detectGeminiResponseSignal(raw); ok &&
+			(sig.Kind == geminiSignalContentFilter || sig.Kind == geminiSignalPromptBlocked) &&
+			mapGeminiFinishReasonToClaudeStopReason(sig.Reason) == "refusal" {
+			refusal = sig.Reason
+		}
+	})
+	if err == nil && refusal != "" {
+		candidates, _ := collected["candidates"].([]any)
+		if len(candidates) == 0 {
+			collected["candidates"] = []any{map[string]any{"finishReason": refusal}}
+		} else if first, ok := candidates[0].(map[string]any); ok && first != nil {
+			if index, _ := first["index"].(float64); index == 0 {
+				first["finishReason"] = refusal
+			}
+		}
+	}
 	return collected, usage, err
 }
 
@@ -3151,6 +3171,10 @@ func unwrapGeminiResponse(raw []byte) ([]byte, error) {
 }
 
 func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel string, rawData []byte, includeInlineData bool) (map[string]any, *ClaudeUsage) {
+	return convertGeminiToClaudeMessageWithOptions(geminiResp, originalModel, rawData, includeInlineData, false)
+}
+
+func convertGeminiToClaudeMessageWithOptions(geminiResp map[string]any, originalModel string, rawData []byte, includeInlineData bool, includeSignedThinking bool) (map[string]any, *ClaudeUsage) {
 	usage := extractGeminiUsage(rawData)
 	if usage == nil {
 		usage = &ClaudeUsage{}
@@ -3167,12 +3191,49 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
 						if !ok {
 							continue
 						}
+						partSig := ""
+						if includeSignedThinking {
+							if sig, _ := pm["thoughtSignature"].(string); isRealGeminiThoughtSignature(sig) {
+								partSig = strings.TrimSpace(sig)
+							}
+						}
+						if isGeminiThoughtPart(pm) {
+							if includeSignedThinking {
+								thoughtText, _ := pm["text"].(string)
+								if thoughtText != "" || partSig != "" {
+									tb := map[string]any{
+										"type":     "thinking",
+										"thinking": thoughtText,
+									}
+									if partSig != "" {
+										tb["signature"] = partSig
+									}
+									contentBlocks = append(contentBlocks, tb)
+								}
+							}
+							continue
+						}
 						// 思考摘要不属于正文；非流式响应不输出思考内容。
 						if text, ok := pm["text"].(string); ok && text != "" && !isGeminiThoughtPart(pm) {
 							contentBlocks = append(contentBlocks, map[string]any{
 								"type": "text",
 								"text": text,
 							})
+							if partSig != "" {
+								contentBlocks = append(contentBlocks, map[string]any{
+									"type":      "thinking",
+									"thinking":  "",
+									"signature": partSig,
+								})
+								partSig = ""
+							}
+						} else if partSig != "" && pm["functionCall"] == nil {
+							contentBlocks = append(contentBlocks, map[string]any{
+								"type":      "thinking",
+								"thinking":  "",
+								"signature": partSig,
+							})
+							partSig = ""
 						}
 						if inlineData, ok := pm["inlineData"].(map[string]any); includeInlineData && ok {
 							mimeType, _ := inlineData["mimeType"].(string)
@@ -3185,6 +3246,24 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
 							}
 						}
 						if fc, ok := pm["functionCall"].(map[string]any); ok {
+							if partSig != "" {
+								attachedToPrev := false
+								if len(contentBlocks) > 0 {
+									if prev, ok := contentBlocks[len(contentBlocks)-1].(map[string]any); ok && prev["type"] == "thinking" {
+										if prevSig, _ := prev["signature"].(string); strings.TrimSpace(prevSig) == "" {
+											prev["signature"] = partSig
+											attachedToPrev = true
+										}
+									}
+								}
+								if !attachedToPrev {
+									contentBlocks = append(contentBlocks, map[string]any{
+										"type":      "thinking",
+										"thinking":  "",
+										"signature": partSig,
+									})
+								}
+							}
 							name, _ := fc["name"].(string)
 							if strings.TrimSpace(name) == "" {
 								name = "tool"
@@ -3228,8 +3307,8 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
 		}
 	}
 
-	stopReason := mapGeminiFinishReasonToClaudeStopReason(extractGeminiFinishReason(geminiResp))
-	if sawToolUse {
+	stopReason := mapGeminiFinishReasonToClaudeStopReason(geminiCompatFinishReason(geminiResp, ""))
+	if sawToolUse && stopReason != "refusal" {
 		stopReason = "tool_use"
 	}
 
@@ -3634,7 +3713,7 @@ func ensureGeminiFunctionCallThoughtSignatures(body []byte) []byte {
 	if !modified {
 		return body
 	}
-	b, err := json.Marshal(payload)
+	b, err := marshalGeminiRequestOrdered(payload)
 	if err != nil {
 		return body
 	}
@@ -3707,15 +3786,51 @@ func (d *geminiTextDelta) reset() {
 	d.seen.Reset()
 }
 
-func mapGeminiFinishReasonToClaudeStopReason(finishReason string) string {
-	switch strings.ToUpper(strings.TrimSpace(finishReason)) {
-	case "MAX_TOKENS":
-		return "max_tokens"
-	case "STOP":
-		return "end_turn"
-	default:
-		return "end_turn"
+// A filtered prompt may have no candidate. Only translate known policy
+// reasons, and keep a refusal if a later chunk contains just usage or STOP.
+func geminiCompatFinishReason(resp map[string]any, previous string) string {
+	if previous != "" && mapGeminiFinishReasonToClaudeStopReason(previous) == "refusal" {
+		return previous
 	}
+	if feedback, ok := resp["promptFeedback"].(map[string]any); ok {
+		if reason, _ := feedback["blockReason"].(string); mapGeminiFinishReasonToClaudeStopReason(reason) == "refusal" {
+			return reason
+		}
+	}
+	if reason := extractGeminiFinishReason(resp); reason != "" {
+		return reason
+	}
+	return previous
+}
+
+func mapGeminiFinishReasonToClaudeStopReason(finishReason string) string {
+	reason := strings.ToUpper(strings.TrimSpace(finishReason))
+	if reason == "MAX_TOKENS" {
+		return "max_tokens"
+	}
+	// Native telemetry also counts unsupported languages as content filters.
+	// Preserve the compatibility protocol's existing language behavior.
+	if reason != "LANGUAGE" && isGeminiContentFilterFinishReason(reason) {
+		return "refusal"
+	}
+	return "end_turn"
+}
+
+// Keep the safety category in Ops without manufacturing a Claude safeguard
+// event. Provider policy stops belong to this request only.
+func markGeminiSafetyRefusal(c *gin.Context, finishReason string, stream bool) {
+	reason := strings.ToUpper(strings.TrimSpace(finishReason))
+	if mapGeminiFinishReasonToClaudeStopReason(reason) != "refusal" {
+		return
+	}
+	MarkOpsStreamErrorValue(c, OpsStreamError{
+		ErrType:        ContentModerationActionCyberPolicy,
+		Code:           reason,
+		Message:        "Gemini content policy stop: " + geminiFinishReasonText(reason),
+		IntendedStatus: http.StatusBadRequest,
+		RequestScoped:  true,
+		NonStream:      !stream,
+	})
 }
 
 func convertClaudeMessagesToGeminiGenerateContent(body []byte, model string) ([]byte, error) {
@@ -3741,6 +3856,9 @@ func buildGeminiGenerateContent(body []byte, model string, markedThinkingSignatu
 	if err != nil {
 		return nil, err
 	}
+	if len(contents) == 0 {
+		return nil, errors.New("no Gemini-compatible conversation contents after conversion")
+	}
 
 	out := make(map[string]any)
 	if systemText != "" {
@@ -3760,7 +3878,67 @@ func buildGeminiGenerateContent(body []byte, model string, markedThinkingSignatu
 	}
 
 	stripGeminiFunctionIDs(out)
-	return json.Marshal(out)
+	return marshalGeminiRequestOrdered(out)
+}
+
+var geminiRequestPreferredKeyOrder = []string{
+	"systemInstruction",
+	"system_instruction",
+	"cachedContent",
+	"tools",
+	"toolConfig",
+	"safetySettings",
+	"generationConfig",
+	"contents",
+}
+
+// marshalGeminiRequestOrdered 将 Gemini 请求顶层对象按稳定顺序序列化，
+// 把静态元数据（systemInstruction、tools、generationConfig 等）置于 contents 之前，
+// 避免默认 map 字典序把 contents 排在请求体最前部触发上游前部字节 WAF 误杀。
+func marshalGeminiRequestOrdered(payload map[string]any) ([]byte, error) {
+	if payload == nil {
+		return []byte("null"), nil
+	}
+
+	seen := make(map[string]struct{}, len(geminiRequestPreferredKeyOrder))
+	keys := make([]string, 0, len(payload))
+	for _, k := range geminiRequestPreferredKeyOrder {
+		if _, ok := payload[k]; ok {
+			keys = append(keys, k)
+			seen[k] = struct{}{}
+		}
+	}
+	if len(keys) < len(payload) {
+		extra := make([]string, 0, len(payload)-len(keys))
+		for k := range payload {
+			if _, ok := seen[k]; !ok {
+				extra = append(extra, k)
+			}
+		}
+		sort.Strings(extra)
+		keys = append(keys, extra...)
+	}
+
+	var buf bytes.Buffer
+	_, _ = buf.WriteString("{")
+	for i, k := range keys {
+		if i > 0 {
+			_ = buf.WriteByte(',')
+		}
+		keyBytes, err := json.Marshal(k)
+		if err != nil {
+			return nil, err
+		}
+		valBytes, err := json.Marshal(payload[k])
+		if err != nil {
+			return nil, err
+		}
+		_, _ = buf.Write(keyBytes)
+		_ = buf.WriteByte(':')
+		_, _ = buf.Write(valBytes)
+	}
+	_ = buf.WriteByte('}')
+	return buf.Bytes(), nil
 }
 
 func stripGeminiFunctionIDs(req map[string]any) {
@@ -3879,7 +4057,7 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
 			var resultPositions []int
 			var resultIDs []string
 
-			for _, block := range content {
+			for blockIdx, block := range content {
 				bm, ok := block.(map[string]any)
 				if !ok {
 					continue
@@ -3888,8 +4066,19 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
 				if bt, _ := bm["type"].(string); bt == "thinking" || bt == "redacted_thinking" {
 					droppedThinking = true
 					if sig, ok := historyThinkingSignature(bm, markedThinkingSignatures); ok {
-						// 只带签名的空思考块是 antigravity 为它前面的文本 part 补发的签名。
-						if thinking, _ := bm["thinking"].(string); strings.TrimSpace(thinking) == "" && attachSignatureToTrailingText(parts, sig, carriedIndex) {
+						// 只带签名的空思考块默认是 antigravity 为它前面的文本 part 补发的签名；
+						// 但如果紧随其后的是无签名的 tool_use，则该签名属于接下来的 functionCall。
+						nextIsUnsignedToolUse := false
+						if blockIdx+1 < len(content) {
+							if nextBM, ok := content[blockIdx+1].(map[string]any); ok && nextBM["type"] == "tool_use" {
+								nextSig, _ := nextBM["signature"].(string)
+								nextIsUnsignedToolUse = strings.TrimSpace(nextSig) == ""
+							}
+						}
+						if !nextIsUnsignedToolUse && func() bool {
+							thinking, _ := bm["thinking"].(string)
+							return strings.TrimSpace(thinking) == ""
+						}() && attachSignatureToTrailingText(parts, sig, carriedIndex) {
 							continue
 						}
 						pendingSignature = sig
@@ -4364,7 +4553,7 @@ func normalizeGeminiRequestForAIStudio(body []byte) []byte {
 		return body
 	}
 
-	normalized, err := json.Marshal(payload)
+	normalized, err := marshalGeminiRequestOrdered(payload)
 	if err != nil {
 		return body
 	}

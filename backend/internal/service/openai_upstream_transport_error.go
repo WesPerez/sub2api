@@ -149,10 +149,14 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 		s.tempUnscheduleOpenAITransportError(ctx, account, safeErr, cooldown)
 	}
 
-	return &UpstreamFailoverError{
+	failure := &UpstreamFailoverError{
 		StatusCode:   http.StatusBadGateway,
 		ResponseBody: openAITransportFailoverBody,
 	}
+	if class == upstreamTransportProxyAuth {
+		failure.Scope = GatewayFailureScopeAccount
+	}
+	return failure
 }
 
 // tempUnscheduleOpenAITransportError marks an account temporarily unschedulable

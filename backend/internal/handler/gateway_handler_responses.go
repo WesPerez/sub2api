@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"strconv"
@@ -32,6 +33,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 
+	routeHint, routerRetry, routerDeadline := takeFirstOutputRoute(c.Request, apiKey.ID)
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
 		h.responsesErrorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
@@ -94,6 +96,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	if rejectSystemOneOnlyPlatform(c, apiKey, h.responsesErrorResponse) {
 		return
 	}
+	originalBody := body
 	if cappedBody, changed, err := applyOpenAIReasoningEffortPolicyForRequest(c, apiKey, body); err != nil {
 		respondOpenAIReasoningEffortPolicyError(c, err, h.responsesErrorResponse)
 		return
@@ -166,10 +169,28 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	defer cleanupNonStreamDrain()
 	requestCtx = c.Request.Context() // 后续转发沿用 requestCtx，需带上续跑策略
 
+	routerOwnsTimeout := reqStream && routeHint.key > 0 && len(c.Request.Header.Values("X-Codex-Turn-State")) == 0 && gjson.GetBytes(originalBody, "previous_response_id").String() == ""
+	routerCanMove := routerOwnsTimeout && !service.OpenAIImageGenerationIntentFromContext(requestCtx) &&
+		!service.IsOpenAIResponsesCompactPath(c) && firstOutputCanMove(c.Request, originalBody)
+	if !routerCanMove || streamStarted {
+		routerDeadline = time.Time{}
+	}
+	if routerOwnsTimeout {
+		reqLog = reqLog.With(zap.String("router_trace", hex.EncodeToString(routeHint.trace[:])), zap.Bool("router_retry", routerRetry))
+	}
+	if !routerDeadline.IsZero() && (routeHint.stage == '1' || routeHint.stage == '2') {
+		routeHint.startAdmission(c, routerDeadline, routerRetry)
+		requestCtx = c.Request.Context()
+	}
+
+	userSlotStart := time.Now()
 	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted)
+	userSlotMS := time.Since(userSlotStart).Milliseconds()
 	if err != nil {
-		reqLog.Warn("gateway.responses.user_slot_acquire_failed", zap.Error(err))
-		h.handleConcurrencyError(c, err, "user", streamStarted)
+		reqLog.Warn("gateway.responses.user_slot_acquire_failed", zap.Int64("user_slot_ms", userSlotMS), zap.Error(err))
+		if !routerSlotExpired(c, reqLog) {
+			h.handleConcurrencyError(c, err, "user", streamStarted)
+		}
 		return
 	}
 	userReleaseFunc = wrapReleaseOnDone(slotCtx, userReleaseFunc)
@@ -254,6 +275,25 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	schedAPIKey := apiKey
 	schedChannelMapping := channelMapping
 	schedReqModel := reqModel
+	if routerOwnsTimeout {
+		routeHint.body = service.HashUsageRequestPayload(originalBody)
+		if routerRetry {
+			preference, blocked := h.firstOutputHints.take(requestCtx, routeHint)
+			if !routerCanMove {
+				blocked = "not_movable"
+			}
+			if blocked != "" {
+				reqLog.Info("responses.first_output_retry_blocked", zap.String("reason", blocked), zap.String("stage", string(routeHint.stage)))
+				c.Header("X-Sub2-Retry-Safe", "false")
+				c.Header("X-Should-Retry", "false")
+				h.responsesStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", "The previous attempt cannot be replayed", streamStarted)
+				return
+			}
+			requestCtx = service.WithOpenAIAccountPreference(requestCtx, preference)
+		} else if routerCanMove {
+			requestCtx = service.WithOpenAIAccountPreference(requestCtx, h.firstOutputHints.recent(routeHint))
+		}
+	}
 
 	for {
 		if failoverClientGone(c) {
@@ -435,6 +475,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 
 		// 4. Acquire account concurrency slot
+		accountSlotStart := time.Now()
 		accountReleaseFunc := selection.ReleaseFunc
 		if !selection.Acquired {
 			if selection.WaitPlan == nil {
@@ -451,11 +492,18 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				&streamStarted,
 			)
 			if err != nil {
-				reqLog.Warn("gateway.responses.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-				h.handleConcurrencyError(c, err, "account", streamStarted)
+				reqLog.Warn("gateway.responses.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Int64("wait_ms", time.Since(accountSlotStart).Milliseconds()), zap.Error(err))
+				if !routerSlotExpired(c, reqLog) {
+					h.handleConcurrencyError(c, err, "account", streamStarted)
+				} else {
+					releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					h.gatewayService.ReleaseAccountSession(releaseCtx, account, selectionSessionHash)
+					cancel()
+				}
 				return
 			}
 		}
+		accountSlotMS := time.Since(accountSlotStart).Milliseconds()
 		// 终检与准入后绑定必须使用选号结果携带的门：门安装在调度栈的局部
 		// ctx 上（composite/fallback 还可能解析出与入口分组不同的门），直接用
 		// requestCtx 会退化为空操作。
@@ -529,27 +577,39 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		// 选号会被 resolved 平台截断池语义）：forward 内的渠道定价作用域与计费
 		// QuotaPlatform 跟随实际平台，对齐 Messages 池 attempt 语义。
 		attemptCtx := requestCtx
+		if account.Platform == service.PlatformGemini && h.geminiCompatService == nil || account.Platform != service.PlatformGemini && shouldUseAntigravityCompat(account) && h.antigravityGatewayService == nil {
+			msg := "Gemini compatibility service is not configured"
+			if account.Platform != service.PlatformGemini {
+				msg = "Antigravity compatibility service is not configured"
+			}
+			h.responsesStreamingAwareError(c, http.StatusBadGateway, "upstream_error", msg, streamStarted)
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			return
+		}
+		if routerSlotExpired(c, reqLog) {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			h.gatewayService.ReleaseAccountSession(releaseCtx, account, selectionSessionHash)
+			cancel()
+			return
+		}
+		var first *firstOutputHint
+		if routerOwnsTimeout {
+			first, attemptCtx = h.firstOutputHints.bind(c, attemptCtx, routeHint, account, routerDeadline)
+			reqLog.Info("responses.first_output_dispatch", zap.Int64("account_id", account.ID),
+				zap.Int64("user_slot_ms", userSlotMS), zap.Int64("account_slot_ms", accountSlotMS))
+		}
 		if isPoolRequest {
 			attemptCtx = compositePoolAttemptContext(attemptCtx, account)
 		}
 		attemptCtx = compositePoolReasoningEffortContext(attemptCtx, c, schedAPIKey, account, body, false)
 		if account.Platform == service.PlatformGemini {
-			if h.geminiCompatService == nil {
-				h.responsesStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "Gemini compatibility service is not configured", streamStarted)
-				if accountReleaseFunc != nil {
-					accountReleaseFunc()
-				}
-				return
-			}
 			result, err = h.geminiCompatService.ForwardAsResponses(attemptCtx, c, account, forwardBody)
 		} else if shouldUseAntigravityCompat(account) {
-			if h.antigravityGatewayService == nil {
-				h.responsesStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "Antigravity compatibility service is not configured", streamStarted)
-				if accountReleaseFunc != nil {
-					accountReleaseFunc()
-				}
-				return
-			}
 			setActualUpstreamEndpoint(c, EndpointAntigravityGenerateContent)
 			result, err = h.antigravityGatewayService.ForwardAsResponses(attemptCtx, c, account, forwardBody, parsedReq)
 		} else if compositeOrPoolDispatchActive(isPoolRequest, schedAPIKey) && compositePoolAccountDelegatesResponsesToOpenAI(account) {
@@ -565,6 +625,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			err = delegateErr
 		} else {
 			result, err = h.gatewayService.ForwardAsResponses(attemptCtx, c, account, forwardBody, parsedReq)
+		}
+		if first != nil {
+			h.firstOutputHints.end(routeHint, first, err == nil, result != nil && (result.FirstTokenMs != nil || result.Usage.OutputTokens > 0 || result.ImageCount > 0), c.Request.Context().Err() != nil || result != nil && result.ClientDisconnect, service.OpenAICompactKeepaliveAdjustedWrittenSize(c) > 0, reqLog)
 		}
 		nonStreamDrain.noteForward(account, result, err)
 
@@ -658,6 +721,14 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 
 		if err != nil {
 			var failoverErr *service.UpstreamFailoverError
+			if stopIncompleteRouterEvent(c, first, err) {
+				if delegatedResult != nil {
+					submitDelegatedUsage()
+				} else if result != nil {
+					submitForwardUsage(result)
+				}
+				return
+			}
 			if !delegated && service.IsReasoningEffortPolicyDenied(err) {
 				respondOpenAIReasoningEffortPolicyError(c, err, func(cc *gin.Context, status int, code, message string) {
 					if streamStarted {
@@ -669,6 +740,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 			if errors.As(err, &failoverErr) {
+				if routerOwnsTimeout && (failoverErr.Reason == service.FirstOutputTimeoutReason || failoverErr.Reason == service.EmptyResponsesCompletedReason) {
+					first.markRouterTimeout(c, failoverErr, routerCanMove, streamStarted)
+					h.responsesStreamingAwareError(c, http.StatusGatewayTimeout, "server_error", "Upstream returned no output", streamStarted || c.Writer.Written())
+					return
+				}
 				// Can't failover if streaming semantic content was already sent
 				if !openAIForwardMayFailover(c, writerSizeBeforeForward, failoverErr) {
 					h.handleResponsesFailoverExhausted(c, failoverErr, true)

@@ -691,13 +691,15 @@ type AccountWaitPlan struct {
 	MaxConcurrency int
 	Timeout        time.Duration
 	MaxWaiting     int
+	routerHead     *routerQueueHead
 }
 
 type AccountSelectionResult struct {
-	Account     *Account
-	Acquired    bool
-	ReleaseFunc func()
-	WaitPlan    *AccountWaitPlan // nil means no wait allowed
+	TransientFallback bool // OpenAI 5xx soft preference relaxed during this selection
+	Account           *Account
+	Acquired          bool
+	ReleaseFunc       func()
+	WaitPlan          *AccountWaitPlan // nil means no wait allowed
 	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
 	stickySessionHit bool
 	// stickyInitialAccountID 记录选号入口在实际生效分组上观测到的既有粘性绑定账号 ID。
@@ -710,6 +712,8 @@ type AccountSelectionResult struct {
 	stickySessionBound bool
 	// preserveStickyBinding 标记本次选号为临时溢出，调用方准入后不得覆写既有粘性绑定。
 	preserveStickyBinding bool
+	// RouterCapacitySpillover marks a temporary equivalent slot, not a new session binding.
+	RouterCapacitySpillover bool
 	// profitGate 携带本次选号真实生效的利润门（无门为 nil）。门安装在调度栈的
 	// 局部 ctx 上，handler 必须经 ContextWithSelectionProfitGate 重放后才能在
 	// 调度栈之外做抢槽后终检与准入后粘性绑定。
@@ -934,6 +938,10 @@ func (e *UpstreamFailoverError) IsCredentialFailure() bool {
 // to account health. Legacy and inference failures retain their existing behavior.
 func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
 	if e == nil || e.Stage == GatewayFailureStageRequestCompatibility {
+		return false
+	}
+	if e.Reason == openAISessionBindingInvalidatedReason ||
+		(e.Reason == FirstOutputTimeoutReason && e.Scope == GatewayFailureScopeRequest) {
 		return false
 	}
 	return !e.IsCredentialFailure() || e.Scope == GatewayFailureScopeAccount

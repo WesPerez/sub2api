@@ -431,12 +431,40 @@ func (h *ConcurrencyHelper) waitForSlotWithPing(c *gin.Context, slotType string,
 
 // waitForSlotWithPingTimeout waits for a concurrency slot with a custom timeout.
 func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
+	return h.waitForSlot(c.Request.Context(), c, slotType, id, maxConcurrency, timeout, isStream, streamStarted, tryImmediate)
+}
+
+func (h *ConcurrencyHelper) waitForSlot(parent context.Context, c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
+	// Bound only admission. A stream that already made progress must outlive this window.
+	end := routerAdmissionEnd(c)
+	managed := !end.IsZero()
+	waitEnd := time.Now().Add(timeout)
+	if managed && end.Before(waitEnd) {
+		waitEnd = end
+	}
+	ctx, cancel := context.WithDeadline(parent, waitEnd)
 	defer cancel()
 
+	// Committing a queue heartbeat to the local Router would lose the
+	// shared deadline and the ability to report an incomplete first event.
+	var ready <-chan struct{}
+	if managed && slotType == "account" {
+		var leave func()
+		ctx, ready, leave = h.concurrencyService.JoinRouterSlotQueue(ctx, id)
+		defer leave()
+	}
+
 	acquireSlot := func() (*service.AcquireResult, error) {
+		if managed && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if slotType == "user" {
-			return h.concurrencyService.AcquireUserSlot(ctx, id, maxConcurrency)
+			result, err := h.concurrencyService.AcquireUserSlot(ctx, id, maxConcurrency)
+			if managed && err == nil && result.Acquired && ctx.Err() != nil {
+				result.ReleaseFunc()
+				return nil, ctx.Err()
+			}
+			return result, err
 		}
 		return h.concurrencyService.AcquireAccountSlot(ctx, id, maxConcurrency)
 	}
@@ -453,7 +481,7 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 
 	// Determine if ping is needed (streaming + ping format defined)
 	pingFormat := resolveSSEPingFormat(c, h.pingFormat)
-	needPing := isStream && pingFormat != "" && h.pingInterval > 0
+	needPing := isStream && !managed && pingFormat != "" && h.pingInterval > 0
 
 	var flusher http.Flusher
 	if needPing {
@@ -502,20 +530,21 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 			}
 			recordGatewayStreamHeartbeat(c, written)
 			flusher.Flush()
-
+			continue
+		case <-ready:
+			// A release is a hint only. Redis must still grant the slot.
 		case <-timer.C:
-			// Try to acquire slot
-			result, err := acquireSlot()
-			if err != nil {
-				return nil, err
-			}
-
-			if result.Acquired {
-				return result.ReleaseFunc, nil
-			}
-			backoff = nextBackoff(backoff)
-			timer.Reset(backoff)
 		}
+		result, err := acquireSlot()
+		if err != nil {
+			return nil, err
+		}
+
+		if result.Acquired {
+			return result.ReleaseFunc, nil
+		}
+		backoff = nextBackoff(backoff)
+		timer.Reset(backoff)
 	}
 }
 

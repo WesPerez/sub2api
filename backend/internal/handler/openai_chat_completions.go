@@ -186,13 +186,13 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
 	selectionCtx := c.Request.Context()
 
-	for {
+	for firstSelection := true; ; firstSelection = false {
 		if failoverClientGone(c) {
 			return
 		}
 		reqLog.Debug("openai_chat_completions.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			selectionCtx,
+			service.WithOpenAITransientFallback(selectionCtx, firstSelection),
 			apiKey.GroupID,
 			"",
 			sessionHash,
@@ -430,6 +430,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			})
 		}
 		if err != nil {
+			h.gatewayService.RecordOpenAISessionBindingInvalidation(c.Request.Context(), apiKey.GroupID, sessionHash, forwardModel, account, err)
 			if result != nil && result.ImageCount > 0 {
 				reqLog.Warn("openai_chat_completions.forward_partial_error_with_image_result",
 					zap.Int64("account_id", account.ID),

@@ -595,11 +595,12 @@ func TestHandleResponsesStreamingResponse_CompactSSEFormat(t *testing.T) {
 	require.Contains(t, rec.Body.String(), `response.completed`)
 }
 
-func TestClaude55ResponsesSignedThinkingBufferedAndStreamed(t *testing.T) {
+func TestMessagesSignedThinkingBufferedAndStreamed(t *testing.T) {
 	payload := strings.Join([]string{
 		"event: message_start\n" + `data: {"type":"message_start","message":{"id":"msg_1","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":10}}}`,
 		"event: content_block_start\n" + `data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
-		"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signed"}}`,
+		"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}`,
+		"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"ned"}}`,
 		"event: content_block_stop\n" + `data: {"type":"content_block_stop","index":0}`,
 		"event: content_block_start\n" + `data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
 		"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ok"}}`,
@@ -607,24 +608,51 @@ func TestClaude55ResponsesSignedThinkingBufferedAndStreamed(t *testing.T) {
 		"event: message_delta\n" + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`,
 		"event: message_stop\n" + `data: {"type":"message_stop"}`,
 	}, "\n\n") + "\n\n"
-	for _, model := range []string{"claude-opus-5-5", "claude-sonnet-5-5"} {
+	for _, model := range []string{"claude-opus-5-5", "claude-sonnet-5-5", "relay-v2", "claude-sonnet-4-6"} {
 		modelPayload := strings.ReplaceAll(payload, "claude-opus-5-5", model)
-		for _, stream := range []bool{false, true} {
+		for _, path := range []string{"stream", "buffer", "native-stream", "native-buffer"} {
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 			resp := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(modelPayload))}
 			svc := &GatewayService{}
 			var err error
-			if stream {
-				_, err = svc.handleResponsesStreamingResponse(resp, c, "public-claude", model, nil, time.Now(), apicompat.ResponsesClientToolMapping{})
-			} else {
-				_, err = svc.handleResponsesBufferedStreamingResponse(resp, c, "public-claude", model, nil, time.Now(), apicompat.ResponsesClientToolMapping{})
+			native := &OpenAIGatewayService{}
+			mapping := apicompat.ResponsesClientToolMapping{}
+			switch path {
+			case "stream":
+				_, err = svc.handleResponsesStreamingResponse(resp, c, "public-model", model, nil, time.Now(), mapping)
+			case "buffer":
+				_, err = svc.handleResponsesBufferedStreamingResponse(resp, c, "public-model", model, nil, time.Now(), mapping)
+			case "native-stream":
+				_, err = native.handleResponsesStreamingFromNativeAnthropic(resp, c, "public-model", model, model, nil, time.Now(), mapping)
+			case "native-buffer":
+				_, err = native.handleResponsesBufferedFromNativeAnthropic(resp, c, "public-model", model, model, nil, time.Now(), mapping)
 			}
 			require.NoError(t, err)
-			require.Contains(t, rec.Body.String(), "anthropic-thinking-v1:")
-			require.Contains(t, rec.Body.String(), "public-claude")
-			require.Contains(t, rec.Body.String(), `"text":"ok"`)
+			body := rec.Body.String()
+			if strings.HasSuffix(path, "stream") {
+				for _, line := range strings.Split(body, "\n") {
+					if data, ok := strings.CutPrefix(line, "data: "); ok && gjson.Get(data, "type").String() == "response.completed" {
+						body = gjson.Get(data, "response").Raw
+						break
+					}
+				}
+			}
+			require.Equal(t, "public-model", gjson.Get(body, "model").String(), path)
+			require.Equal(t, "ok", gjson.Get(body, "output.1.content.0.text").String(), path)
+			require.Contains(t, gjson.Get(body, "output.0.encrypted_content").String(), "anthropic-thinking-v1:")
+			req := &apicompat.ResponsesRequest{Model: model, Input: json.RawMessage(gjson.Get(body, "output").Raw), Reasoning: &apicompat.ResponsesReasoning{Effort: "low"}}
+			converted, err := responsesToNativeMessages(req, "public-model")
+			require.NoError(t, err)
+			require.Len(t, converted.Messages, 1)
+			if model == "claude-sonnet-4-6" {
+				require.NotContains(t, string(converted.Messages[0].Content), "signature")
+				req.Reasoning.Effort = "high"
+				converted, err = responsesToNativeMessages(req, "public-model")
+				require.NoError(t, err)
+			}
+			require.Equal(t, "signed", gjson.GetBytes(converted.Messages[0].Content, "0.signature").String())
 		}
 	}
 }

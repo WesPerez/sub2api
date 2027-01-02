@@ -29,6 +29,8 @@ func TestGeminiNativeReasoningPricingUsesExplicitForwardedLevel(t *testing.T) {
 				{"high", map[string]any{"thinkingLevel": "high"}, "high", 2},
 				{"uppercase_high", map[string]any{"thinkingLevel": "HIGH"}, "high", 2},
 				{"snake_case_high", map[string]any{"thinking_level": "high"}, "high", 2},
+				{"uppercase_xhigh", map[string]any{"thinkingLevel": "XHIGH"}, "xhigh", 3},
+				{"snake_case_xhigh", map[string]any{"thinking_level": "XHIGH"}, "xhigh", 3},
 				{"minimal", map[string]any{"thinkingLevel": "minimal"}, "minimal", 1.1},
 				{"low", map[string]any{"thinkingLevel": "low"}, "low", 1.2},
 				{"medium", map[string]any{"thinkingLevel": "medium"}, "medium", 1.5},
@@ -45,7 +47,7 @@ func TestGeminiNativeReasoningPricingUsesExplicitForwardedLevel(t *testing.T) {
 					request := map[string]any{
 						"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]string{"text": "hello"}}}},
 					}
-					if tc.name == "snake_case_high" {
+					if strings.HasPrefix(tc.name, "snake_case_") {
 						request["generation_config"] = map[string]any{"thinking_config": tc.thinking}
 					} else if tc.thinking != nil {
 						request["generationConfig"] = map[string]any{"thinkingConfig": tc.thinking}
@@ -97,7 +99,7 @@ func TestGeminiNativeReasoningPricingUsesExplicitForwardedLevel(t *testing.T) {
 					require.Len(t, upstream.requestBodies, 1)
 					forwardedPath := "generationConfig.thinkingConfig.thinkingLevel"
 					requestedLevel, _ := tc.thinking["thinkingLevel"].(string)
-					if tc.name == "snake_case_high" {
+					if strings.HasPrefix(tc.name, "snake_case_") {
 						forwardedPath = "generation_config.thinking_config.thinking_level"
 						requestedLevel, _ = tc.thinking["thinking_level"].(string)
 					}
@@ -120,7 +122,7 @@ func TestGeminiNativeReasoningPricingUsesExplicitForwardedLevel(t *testing.T) {
 						ModelPricing: []ChannelModelPricing{{
 							Models: []string{model}, BillingMode: BillingModeToken,
 							InputPrice: testPtrFloat64(0.05), OutputPrice: testPtrFloat64(0.1),
-							ReasoningEffortMultipliers: map[string]float64{"minimal": 1.1, "low": 1.2, "medium": 1.5, "high": 2},
+							ReasoningEffortMultipliers: map[string]float64{"minimal": 1.1, "low": 1.2, "medium": 1.5, "high": 2, "xhigh": 3},
 						}},
 					}}
 					require.NoError(t, billing.RecordUsage(context.Background(), &RecordUsageInput{
@@ -128,6 +130,7 @@ func TestGeminiNativeReasoningPricingUsesExplicitForwardedLevel(t *testing.T) {
 					}))
 					require.NotNil(t, usageRepo.lastLog)
 					require.Equal(t, tc.wantEffort, optionalStringValue(usageRepo.lastLog.ReasoningEffort))
+					require.Equal(t, tc.wantEffort, optionalStringValue(usageRepo.lastLog.RequestedReasoningEffort))
 					require.InDelta(t, tc.multiplier, usageRepo.lastLog.TotalCost, 1e-12)
 					require.InDelta(t, tc.multiplier*0.5, usageRepo.lastLog.ActualCost, 1e-12)
 					require.InDelta(t, tc.multiplier*0.5, userRepo.lastAmount, 1e-12)

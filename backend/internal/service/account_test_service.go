@@ -2691,7 +2691,7 @@ func (s *AccountTestService) buildGeminiAPIKeyRequest(ctx context.Context, accou
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-goog-api-key", apiKey)
+	setGeminiAPIKeyHeaders(req, apiKey, account.geminiUserAgent())
 
 	return req, nil
 }

@@ -1210,6 +1210,9 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 		}
 	}
 	for i := 0; i < len(selectionOrder); i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, compactBlocked, err
+		}
 		candidate := selectionOrder[i]
 		if candidate.account == nil {
 			continue
@@ -1559,7 +1562,7 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 			filterStats.exclude("platform_mismatch")
 			continue
 		}
-		if s.service.isOpenAIAccountRequestRuntimeBlocked(account, req.RequestedModel) {
+		if s.service.accountBlockedForSelection(ctx, account, req.RequestedModel) {
 			filterStats.exclude("runtime_blocked")
 			continue
 		}
@@ -1804,6 +1807,9 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 		wantAttempted := pass == 1 || pass == 3
 		wantKnownFull := pass >= 2
 		for _, candidate := range attempt.selectionOrder {
+			if err := ctx.Err(); err != nil {
+				return nil, candidateCount, topK, loadSkew, err
+			}
 			if candidate.account == nil {
 				continue
 			}
@@ -1897,7 +1903,7 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if openAICompositePoolActive(ctx) && !openAICompositePoolAllowsAccount(ctx, account) {
 		return false, "platform_mismatch"
 	}
-	if s != nil && s.service != nil && s.service.isOpenAIAccountRequestRuntimeBlocked(account, req.RequestedModel) {
+	if s != nil && s.service != nil && s.service.accountBlockedForSelection(ctx, account, req.RequestedModel) {
 		return false, "runtime_blocked"
 	}
 	if s != nil && s.service != nil && s.service.isOpenAIProxyStreamQuarantined(ctx, account) {
@@ -2028,7 +2034,7 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 		}
 	}
 
-	result, _, _ := openAIAdvancedSchedulerSettingSF.Do(openAIAdvancedSchedulerSettingKey, func() (any, error) {
+	result, _, _ := doContextSingleflight(ctx, &openAIAdvancedSchedulerSettingSF, openAIAdvancedSchedulerSettingKey, func() (any, error) {
 		if cached, ok := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting); ok && cached != nil {
 			if time.Now().UnixNano() < cached.expiresAt {
 				return openAIAdvancedSchedulerRuntimeSettings{
@@ -2283,13 +2289,49 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForImages(
 	return selection, decision, err
 }
 
-// selectAccountWithScheduler wraps selectAccountWithSchedulerBySize with a
-// fail-open second pass for the proxy stream circuit (#5056): when the only
-// reason no account is available is that every candidate sits behind a
-// quarantined proxy, the quarantine must degrade to a preference instead of
-// zeroing out capacity. The retry re-runs the exact same selection with the
-// quarantine checks bypassed, so healthy proxies always win the first pass
-// and quarantined ones only serve when nothing else can.
+type openAITransientPassKey struct{}
+type openAITransientFallbackKey struct{}
+
+// WithOpenAITransientFallback opts in only the first selection of a new
+// HTTP request. Router replays and same-account retries are never eligible.
+func WithOpenAITransientFallback(ctx context.Context, allow bool) context.Context {
+	return context.WithValue(ctx, openAITransientFallbackKey{}, allow)
+}
+
+func inOpenAITransientFallback(ctx context.Context) bool {
+	pass, _ := ctx.Value(openAITransientPassKey{}).(*openAITransientPass)
+	return pass != nil && pass.fallback
+}
+
+// Scoped to a single selection. Track a real soft exclusion instead of
+// parsing the error text or scanning unrelated accounts on every miss.
+type openAITransientPass struct {
+	seen     atomic.Bool
+	fallback bool
+	skipID   int64
+	listKey  endpointCandidatesKey
+	list     atomic.Pointer[endpointCandidates]
+}
+
+// Only a fresh selection may probe a cooling account. Never increase the
+// request-local failover budget, move an owner or restart a Router attempt.
+func canProbeOpenAIModel(ctx context.Context, platform, previous string, excluded map[int64]struct{}, compact bool, transport OpenAIUpstreamTransport, capability OpenAIEndpointCapability, images OpenAIImagesCapability) bool {
+	allowed, _ := ctx.Value(openAITransientFallbackKey{}).(bool)
+	admission, _ := ctx.Value(routerSlotKey{}).(routerAdmission)
+	if !allowed || admission.retry || (!admission.end.IsZero() && !time.Now().Before(admission.end)) ||
+		NormalizeOpenAICompatiblePlatform(platform) != PlatformOpenAI || previous != "" || len(excluded) > 0 ||
+		compact || images != "" || (transport != OpenAIUpstreamTransportAny && transport != OpenAIUpstreamTransportHTTPSSE) {
+		return false
+	}
+	switch capability {
+	case "", OpenAIEndpointCapabilityChatCompletions, OpenAIEndpointCapabilityEmbeddings, OpenAIEndpointCapabilityAlphaSearch:
+		return true
+	}
+	return false
+}
+
+// Keep the ordinary endpoint, account and proxy preferences ahead of
+// the last-resort pass. This function selects a slot and never sends.
 func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	ctx context.Context,
 	groupID *int64,
@@ -2304,6 +2346,105 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	platform string,
 	previousResponseCanMove bool,
 	useUpstreamTokenCost bool,
+) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	// Session conflicts apply to every pass, even when soft preferences
+	// are relaxed. Read them once for this selection.
+	original := excludedIDs
+	if NormalizeOpenAICompatiblePlatform(platform) == PlatformOpenAI {
+		original = s.withOpenAISessionAccountExclusions(ctx, groupID, sessionHash, requestedModel, excludedIDs)
+	}
+	avoidIDs := original
+	if avoid, ok := ctx.Value(openAIAccountPreferenceKey{}).(OpenAIAccountPreference); ok && previousResponseID == "" {
+		avoidIDs = avoid.excluding(original)
+	}
+	ctx, preferred := s.preferUntriedOpenAIEndpoints(ctx, groupID, platform, previousResponseID, previousResponseCanMove, avoidIDs)
+
+	choose := func(passCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+		var selection *AccountSelectionResult
+		var decision OpenAIAccountScheduleDecision
+		var err error
+		lastCount := -1
+		for _, ids := range []map[int64]struct{}{preferred, avoidIDs, original} {
+			// Each pass only removes exclusions. Equal sizes mean identical sets.
+			if len(ids) == lastCount {
+				continue
+			}
+			lastCount = len(ids)
+			selection, decision, err = s.selectAccountWithSchedulerEndpointPass(passCtx, groupID, previousResponseID, sessionHash, requestedModel, ids, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+			if passCtx.Err() != nil || (!errors.Is(err, ErrNoAvailableAccounts) && !errors.Is(err, ErrNoAvailableCompactAccounts)) {
+				break
+			}
+		}
+		return selection, decision, err
+	}
+	var pass *openAITransientPass
+	if canProbeOpenAIModel(ctx, platform, previousResponseID, excludedIDs, requireCompact, requiredTransport, requiredCapability, requiredImageCapability) {
+		pass = &openAITransientPass{listKey: endpointCandidatesKey{group: derefGroupID(groupID), platform: PlatformOpenAI}}
+		ctx = context.WithValue(ctx, openAITransientPassKey{}, pass)
+	}
+	selection, decision, err := choose(ctx)
+	if pass != nil && pass.seen.Load() && selection == nil && errors.Is(err, ErrNoAvailableAccounts) && ctx.Err() == nil {
+		if list := pass.list.Load(); list != nil {
+			ctx = context.WithValue(ctx, pass.listKey, *list)
+		}
+		// One bounded reselection if another caller won the same lease or
+		// the preferred candidate only offered a wait plan. No HTTP retry.
+		var skipID int64
+		for range 2 {
+			probeCtx := context.WithValue(ctx, openAITransientPassKey{}, &openAITransientPass{fallback: true, skipID: skipID})
+			candidate, fallback, probeErr := choose(probeCtx)
+			if probeErr != nil && !errors.Is(probeErr, ErrNoAvailableAccounts) {
+				return nil, fallback, probeErr
+			}
+			if candidate == nil {
+				break
+			}
+			if probeErr == nil && s.reserveOpenAIModelProbe(ctx, candidate, requestedModel) {
+				candidate.TransientFallback = true
+				return candidate, fallback, nil
+			}
+			if candidate.ReleaseFunc != nil {
+				candidate.ReleaseFunc()
+			}
+			if candidate.Account == nil || ctx.Err() != nil || (!RouterSlotDeadline(ctx).IsZero() && !time.Now().Before(RouterSlotDeadline(ctx))) {
+				break
+			}
+			skipID = candidate.Account.ID
+		}
+	}
+	return selection, decision, openAISessionExclusionSelectionError(err, len(original) > len(excludedIDs))
+}
+
+func (s *OpenAIGatewayService) reserveOpenAIModelProbe(ctx context.Context, selection *AccountSelectionResult, model string) bool {
+	a := selection.Account
+	now := time.Now()
+	if a == nil || !selection.Acquired || a.Platform != PlatformOpenAI || a.Type != AccountTypeAPIKey ||
+		ctx.Err() != nil || !a.IsSchedulable() {
+		return false
+	}
+	if end := RouterSlotDeadline(ctx); !end.IsZero() && !now.Before(end) {
+		return false
+	}
+	key := canonicalOpenAIAccountSchedulingModel(a, model)
+	release, ok := s.getOpenAIAccountModelTransientState().reserveProbe(a.ID, key, now)
+	if !ok || release == nil {
+		return ok
+	}
+	slot := selection.ReleaseFunc
+	selection.ReleaseFunc = sync.OnceFunc(func() {
+		defer release()
+		if slot != nil {
+			slot()
+		}
+	})
+	return true
+}
+
+func (s *OpenAIGatewayService) selectAccountWithSchedulerEndpointPass(
+	ctx context.Context, groupID *int64, previousResponseID, sessionHash, requestedModel string,
+	excludedIDs map[int64]struct{}, requiredTransport OpenAIUpstreamTransport,
+	requiredCapability OpenAIEndpointCapability, requiredImageCapability OpenAIImagesCapability,
+	requireCompact bool, platform string, previousResponseCanMove, useUpstreamTokenCost bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	selection, decision, err := s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
 	if err == nil || openAIProxyStreamQuarantineBypassed(ctx) {
@@ -2692,6 +2833,12 @@ func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Accou
 }
 
 func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Account, model string, success bool, firstTokenMs *int, observedErr ...error) bool {
+	return s.ReportOpenAIAccountScheduleResultContext(context.Background(), account, model, success, firstTokenMs, observedErr...)
+}
+
+func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResultContext(ctx context.Context, account *Account, model string, success bool, firstTokenMs *int, observedErr ...error) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
 	if account == nil {
 		return false
 	}
@@ -2705,16 +2852,16 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 	healthTripped := false
 	if s != nil && s.rateLimitService != nil {
 		if success {
-			s.rateLimitService.ObserveOpenAIAPIKeyHealthSuccess(context.Background(), account)
+			s.rateLimitService.ObserveOpenAIAPIKeyHealthSuccess(ctx, account)
 		} else if len(observedErr) > 0 && observedErr[0] != nil {
-			healthTripped = s.rateLimitService.ObserveOpenAIAPIKeyHealthFailure(context.Background(), account, observedErr[0])
+			healthTripped = s.rateLimitService.ObserveOpenAIAPIKeyHealthFailure(ctx, account, observedErr[0])
 		}
 	}
 	if success {
 		s.openaiOAuth429RetryStartedAt.Delete(accountID)
 		s.clearOpenAIAccountModelTransientState(accountID, normalizeOpenAIAccountModelTransientModel(model))
 	}
-	scheduler := s.getOpenAIAccountScheduler(context.Background())
+	scheduler := s.getOpenAIAccountScheduler(ctx)
 	if scheduler == nil {
 		return healthTripped
 	}
@@ -2732,7 +2879,11 @@ func (s *OpenAIGatewayService) ObserveOpenAIAccountHealthFailure(ctx context.Con
 }
 
 func (s *OpenAIGatewayService) RecordOpenAIAccountSwitch() {
-	scheduler := s.getOpenAIAccountScheduler(context.Background())
+	s.RecordOpenAIAccountSwitchContext(context.Background())
+}
+
+func (s *OpenAIGatewayService) RecordOpenAIAccountSwitchContext(ctx context.Context) {
+	scheduler := s.getOpenAIAccountScheduler(ctx)
 	if scheduler == nil {
 		return
 	}

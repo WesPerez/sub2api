@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/gemini"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -74,6 +75,7 @@ func geminiModelNameCarriesThinkingTier(model string) bool {
 type claudeThinkingIntent struct {
 	thinkingType string // enabled / adaptive / disabled / 空
 	tier         string // minimal / low / medium / high / 空
+	extraHigh    bool   // 保留 Messages max 对应的原生 xhigh，旧模型仍按 high 处理
 	budgetTokens int    // thinking.type=enabled 时的 budget_tokens
 }
 
@@ -87,7 +89,8 @@ func parseClaudeThinkingIntent(claudeBody []byte) claudeThinkingIntent {
 		intent.tier = "minimal"
 		return intent
 	}
-	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(claudeBody, "output_config.effort").String())) {
+	effort := strings.ToLower(strings.TrimSpace(gjson.GetBytes(claudeBody, "output_config.effort").String()))
+	switch effort {
 	case "none", "minimal":
 		intent.tier = "minimal"
 	case "low":
@@ -96,6 +99,7 @@ func parseClaudeThinkingIntent(claudeBody []byte) claudeThinkingIntent {
 		intent.tier = "medium"
 	case "high", "xhigh", "max":
 		intent.tier = "high"
+		intent.extraHigh = effort != "high"
 	}
 	if intent.thinkingType == "enabled" {
 		intent.budgetTokens = int(gjson.GetBytes(claudeBody, "thinking.budget_tokens").Int())
@@ -115,7 +119,7 @@ func claudeRequestEnablesThinking(claudeBody []byte) bool {
 
 // geminiThinkingLevelFor 把思考意图映射为 thinkingLevel；返回空串表示交给模型默认档位。
 // minimal 只发给 flash 系列，其余模型用 low；medium 只发给 flash 系列、Gemini 3.1 Pro
-// 与 Gemini 4 Carbon，其余模型用 high。未指定档位时保留上游默认值。
+// 与 Gemini 4 Carbon / Neon，其余模型用 high。未指定档位时保留上游默认值。
 func geminiThinkingLevelFor(model string, intent claudeThinkingIntent) string {
 	tier := intent.tier
 	if tier == "" && intent.budgetTokens > 0 {
@@ -129,6 +133,14 @@ func geminiThinkingLevelFor(model string, intent claudeThinkingIntent) string {
 		}
 	}
 	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
+	if gemini.IsNeon(name) {
+		if intent.extraHigh {
+			return "XHIGH"
+		}
+		if tier == "medium" {
+			return tier
+		}
+	}
 	isFlash := strings.Contains(name, "flash")
 	if tier == "minimal" && !isFlash {
 		tier = "low"

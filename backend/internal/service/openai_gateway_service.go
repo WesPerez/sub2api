@@ -502,6 +502,7 @@ type OpenAIGatewayService struct {
 	openaiWSStateStoreOnce         sync.Once
 	openaiSchedulerOnce            sync.Once
 	openaiProxyStreamCircuitOnce   sync.Once
+	openaiEndpointOutageOnce       sync.Once
 	openaiWSPassthroughDialerOnce  sync.Once
 	openaiModelTransientOnce       sync.Once
 	openaiVideoStoreOnce           sync.Once
@@ -517,6 +518,7 @@ type OpenAIGatewayService struct {
 	openaiVideoOptInCache          openAIVideoGroupOptInCache
 	openaiVideoToolSupportCache    openAIVideoToolSupportCache
 	openaiProxyStreamCircuit       *openAIProxyStreamCircuit
+	openaiEndpointOutage           *openAIEndpointOutageCircuit
 	openaiProxyStreamFailOpenLogAt atomic.Int64
 
 	openaiWSFallbackUntil               sync.Map // key: int64(accountID), value: time.Time
@@ -535,6 +537,7 @@ type OpenAIGatewayService struct {
 	openAIModelsCache                   openAIModelsCache
 	openaiCompatSessionResponses        sessionMemoryCache
 	openaiCompatAnthropicDigestSessions sessionMemoryCache
+	agentPromptKeys                     agentPromptCache
 	// openaiCodexTurnStateOrigins: 下游会话 seed → openAICodexTurnStateOrigin，
 	// 记录最近一次向该会话下发 x-codex-turn-state 的铸造账号，供出站守卫
 	// 剥离跨账号回带（openai_codex_turn_state.go）。
@@ -760,6 +763,7 @@ func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
 	}
 	s.openaiCompatSessionResponses.Close()
 	s.openaiCompatAnthropicDigestSessions.Close()
+	s.agentPromptKeys.entries.Close()
 	if s.openaiWSPool != nil {
 		s.openaiWSPool.Close()
 	}
@@ -1134,14 +1138,18 @@ func SnapshotOpenAICompatibilityFallbackMetrics() OpenAICompatibilityFallbackMet
 }
 
 func (s *OpenAIGatewayService) detectCodexClientRestriction(c *gin.Context, account *Account, body []byte) CodexClientRestrictionDetectionResult {
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	return s.detectCodexClientRestrictionWithContext(ctx, c, account, body)
+}
+
+func (s *OpenAIGatewayService) detectCodexClientRestrictionWithContext(ctx context.Context, c *gin.Context, account *Account, body []byte) CodexClientRestrictionDetectionResult {
 	// 安全默认：即便缺 settingService（仅测试/误配可达）也保持指纹门为默认种子，
 	// 避免零值 policy（nil 信号）让指纹门失败开放。有 settingService 时整体覆盖为全局策略。
 	policy := CodexRestrictionPolicy{EngineFingerprintSignals: openai.DefaultEngineFingerprintSignals}
 	if account != nil && account.IsCodexCLIOnlyEnabled() && s != nil && s.settingService != nil {
-		ctx := context.Background()
-		if c != nil && c.Request != nil {
-			ctx = c.Request.Context()
-		}
 		policy = s.settingService.GetCodexRestrictionPolicy(ctx)
 	}
 	return s.getCodexClientRestrictionDetector().Detect(c, account, policy, body)

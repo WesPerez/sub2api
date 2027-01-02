@@ -168,3 +168,78 @@ func TestOpenAIModelTransient_StateIsBoundedAndConcurrencySafe(t *testing.T) {
 
 	assert.LessOrEqual(t, state.size(), maxEntries)
 }
+
+func TestOpenAIModelTransientProbeLease(t *testing.T) {
+	now := time.Now()
+	state := newOpenAIAccountModelTransientState(32)
+	fail := func(at time.Time) {
+		state.recordUpstreamFailure(1, "model", at, true, 0)
+	}
+	fail(now)
+	fail(now)
+	const workers = 16
+	var wg sync.WaitGroup
+	releases := make(chan func(), workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if release, ok := state.reserveProbe(1, "MODEL", now); ok {
+				releases <- release
+			}
+		}()
+	}
+	wg.Wait()
+	require.Len(t, releases, 1)
+	release := <-releases
+	require.Positive(t, state.active(1, "model", now).retryDelay(now))
+	_, ok := state.reserveProbe(1, "model", now.Add(2*time.Second))
+	require.False(t, ok, "a slow upstream still owns the probe")
+	release()
+	_, ok = state.reserveProbe(1, "model", now.Add(time.Millisecond))
+	require.False(t, ok, "a fast failure must not cause an unbounded burst")
+	later := now.Add(2 * time.Second)
+	next, ok := state.reserveProbe(1, "model", later)
+	require.True(t, ok)
+	fail(later)
+	release()
+	_, ok = state.reserveProbe(1, "model", later.Add(2*time.Second))
+	require.False(t, ok, "a stale release cannot clear a later reservation")
+	next()
+	require.True(t, state.isBlocked(1, "model", later))
+	require.Zero(t, state.active(1, "model", later.Add(2*time.Second)).retryDelay(later.Add(2*time.Second)))
+	state.recordSuccess(1, "model")
+	require.False(t, state.isBlocked(1, "model", later))
+}
+
+func TestOpenAIModelTransientExplicitWaitSurvivesFailures(t *testing.T) {
+	now := time.Now()
+	state := newOpenAIAccountModelTransientState(32)
+	state.recordUpstreamFailure(1, "model", now, true, 20*time.Second)
+	require.Equal(t, 20*time.Second, state.active(1, "model", now).retryDelay(now))
+	state.recordUpstreamFailure(1, "model", now, true, 0)
+	state.recordUpstreamFailure(1, "model", now, true, 0)
+	_, ok := state.reserveProbe(1, "model", now.Add(19*time.Second))
+	require.False(t, ok)
+	release, ok := state.reserveProbe(1, "model", now.Add(20*time.Second))
+	require.True(t, ok)
+	release()
+	state.recordFailure(2, "model", now)
+	state.recordFailure(2, "model", now)
+	state.recordUpstreamFailure(2, "model", now, true, 0)
+	_, ok = state.reserveProbe(2, "model", now)
+	require.False(t, ok, "a subsequent 503 must not waive a 400 block")
+}
+
+func TestOpenAIModelTransientParallelSuccessAndExpiry(t *testing.T) {
+	now := time.Now()
+	state := newOpenAIAccountModelTransientState(1)
+	state.recordUpstreamFailure(1, "model", now, true, time.Hour)
+	state.recordSuccess(1, "model")
+	state.recordUpstreamFailure(2, "other", now, true, 0)
+	require.Equal(t, 20*time.Minute, state.remaining(1, "model", now.Add(40*time.Minute)))
+	require.Equal(t, 1, state.size())
+	require.Zero(t, state.remaining(1, "model", now.Add(time.Hour)))
+	state.recordUpstreamFailure(2, "other", now.Add(time.Hour), true, 0)
+	require.Equal(t, 1, state.size())
+}

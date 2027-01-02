@@ -42,6 +42,16 @@ func resolveAnthropicResponsesModel(account *Account, requestedModel string) str
 	return mappedModel
 }
 
+// Only native Messages bridges can round-trip signed thinking. For strict
+// non-adaptive upstreams keep the existing no-thinking behavior at low effort.
+func responsesToNativeMessages(req *apicompat.ResponsesRequest, originalModel string) (*apicompat.AnthropicRequest, error) {
+	if ShouldPreFilterThinkingBlocks(req.Model) && !isClaude55SignedThinkingModel(req.Model) &&
+		(req.Reasoning == nil || req.Reasoning.Effort == "" || req.Reasoning.Effort == "low") {
+		return apicompat.ResponsesToAnthropicRequest(req)
+	}
+	return apicompat.NewAnthropicThinkingScope(originalModel, req.Model).Request(req)
+}
+
 // ForwardAsResponses accepts an OpenAI Responses API request body, converts it
 // to Anthropic Messages format, forwards to the Anthropic upstream, and converts
 // the response back to Responses format. This enables OpenAI Responses API
@@ -93,11 +103,9 @@ func (s *GatewayService) ForwardAsResponses(
 		return nil, err
 	}
 	responsesReq.Model = mappedModel
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
+	anthropicReq, err := responsesToNativeMessages(&responsesReq, originalModel)
 	if err != nil {
-		if isClaude55SignedThinkingModel(mappedModel) {
-			writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		}
+		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
 	}
 
@@ -149,6 +157,14 @@ func (s *GatewayService) ForwardAsResponses(
 	var upstreamReq *http.Request
 	var forwardedBody []byte
 	var resp *http.Response
+	var releaseBeforeOutput func() bool
+	var managed context.Context
+	if clientStream && routerFirstOutputOwned(ctx) {
+		var cancel context.CancelFunc
+		managed, releaseBeforeOutput, cancel = detachUntilProgress(ctx)
+		defer cancel()
+		defer releaseBeforeOutput()
+	}
 	for retriedRotatedToken := false; ; {
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
 		upstreamReq, forwardedBody, err = s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
@@ -156,10 +172,16 @@ func (s *GatewayService) ForwardAsResponses(
 		if err != nil {
 			return nil, fmt.Errorf("build upstream request: %w", err)
 		}
+		if managed != nil {
+			upstreamReq = upstreamReq.WithContext(managed)
+		}
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
 				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
@@ -261,7 +283,7 @@ func (s *GatewayService) ForwardAsResponses(
 	var handleErr error
 	if clientStream {
 		writerSizeBeforeStream := c.Writer.Size()
-		result, handleErr = s.handleResponsesStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping)
+		result, handleErr = s.handleResponsesStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping, releaseBeforeOutput)
 		var sseErr *sseStreamErrorEventError
 		switch {
 		case errors.As(handleErr, &sseErr):
@@ -666,7 +688,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	if isClaude55SignedThinkingModel(mappedModel) {
 		finalResp.Model = mappedModel
 	}
-	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
+	responsesResp := apicompat.NewAnthropicThinkingScope(originalModel, mappedModel).Response(finalResp)
 	responsesResp.Model = originalModel // Use original model name
 
 	if s.responseHeaderFilter != nil {
@@ -714,6 +736,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	reasoningEffort *string,
 	startTime time.Time,
 	clientToolMapping apicompat.ResponsesClientToolMapping,
+	stopPreflight ...func() bool,
 ) (*ForwardResult, error) {
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
@@ -727,9 +750,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.WriteHeader(http.StatusOK)
 
-	state := apicompat.NewAnthropicEventToResponsesState()
-	state.Model = originalModel
-	state.PreserveThinkingSignatures = isClaude55SignedThinkingModel(mappedModel)
+	state := apicompat.NewAnthropicThinkingScope(originalModel, mappedModel).StreamState()
 	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
 	var usage ClaudeUsage
@@ -759,8 +780,11 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	}
 
 	// processEvent handles a single parsed Anthropic SSE event.
-	processEvent := func(event *apicompat.AnthropicStreamEvent) {
-		if firstChunk && event.Type != "ping" {
+	processEvent := func(event *apicompat.AnthropicStreamEvent, raw []byte) {
+		if firstChunk && convertedToken(openAIWSPayloadStringView(raw)) {
+			if len(stopPreflight) > 0 && stopPreflight[0] != nil {
+				stopPreflight[0]()
+			}
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms
@@ -806,6 +830,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			}
 			for _, restored := range payloads {
 				eventType := gjson.GetBytes(restored, "type").String()
+				observeRouterEvent(c, restored, eventType)
 				if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
 					stream.markClientDisconnected()
 					return
@@ -833,6 +858,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 					continue
 				}
 				out := reverseToolNamesIfPresentString(c, sse)
+				observeRouterSSE(c, out, evt.Type)
 				fmt.Fprint(c.Writer, out) //nolint:errcheck
 			}
 			c.Writer.Flush()
@@ -885,14 +911,14 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			if stream.upstreamErrType != "" {
 				break
 			}
-			processEvent(&event)
+			processEvent(&event, payload)
 		}
 		if stream.upstreamErrType != "" {
 			break
 		}
 	}
 
-	flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processEvent)
+	flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, func(event *apicompat.AnthropicStreamEvent) { raw, _ := json.Marshal(event); processEvent(event, raw) })
 	if stream.upstreamErrPayload != "" {
 		MarkClaudeSafeguardError(c, "", http.StatusOK, []byte(stream.upstreamErrPayload), &usage)
 	}

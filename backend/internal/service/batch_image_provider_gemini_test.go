@@ -39,6 +39,16 @@ func TestGeminiProvider_SupportsOnlyGeminiAPIKeyWithSecret(t *testing.T) {
 	require.False(t, provider.SupportsAccount(nil))
 }
 
+func TestGeminiBatchUserAgentIsPerAccount(t *testing.T) {
+	client := NewGeminiBatchHTTPClient("", nil)
+	for _, ua := range []string{"batch/1", "", "batch/2"} {
+		ctx, key := geminiBatchCredentials(context.Background(), &Account{Credentials: map[string]any{"api_key": "key", "user_agent": ua}})
+		req, err := client.newRequest(ctx, "GET", "/v1beta/files", key, nil)
+		require.NoError(t, err)
+		require.Equal(t, ua, req.UserAgent())
+	}
+}
+
 func TestGeminiProvider_MissingAPIKeyRejected(t *testing.T) {
 	provider := NewGeminiAPIBatchImageProvider(&fakeGeminiBatchClient{})
 	_, err := provider.Submit(context.Background(), nil, &Account{Platform: PlatformGemini, Type: AccountTypeAPIKey}, validGeminiBatchInput())
