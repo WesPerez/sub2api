@@ -38,7 +38,7 @@ node_modules/
 # Go build cache (will be built in container)
 backend/vendor/
 
-# Test files
+# Go tests are run by the separate backend-ci workflow, not during image builds.
 *_test.go
 **/*.test.js
 coverage/
@@ -83,3 +83,4 @@ deploy/redis_data/
 .claude/
 issues/
 CLAUDE.md
+.ci-go-cache

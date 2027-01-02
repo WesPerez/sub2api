@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -131,4 +132,69 @@ func TestPricingStartupBackgroundCheckKeepsLocalDataWhenHashFetchFails(t *testin
 	p := svc.GetModelPricing("remote-model")
 	require.NotNil(t, p)
 	require.InDelta(t, 1e-6, p.InputCostPerToken, 1e-12)
+}
+
+func TestPricingDownloadPersistenceFailureKeepsAnchorAndRetries(t *testing.T) {
+	newBody := `{` + hotReloadModelJSON("remote-model", 3e-6, 6e-6) + `}`
+	newHash := fmt.Sprintf("%x", sha256.Sum256([]byte(newBody)))
+	remote := &stubPricingRemoteClient{body: newBody, hash: newHash}
+	blockedDir := filepath.Join(t.TempDir(), "not-a-directory")
+	require.NoError(t, os.WriteFile(blockedDir, []byte("blocked"), 0644))
+	svc := NewPricingService(&config.Config{Pricing: config.PricingConfig{
+		DataDir:   blockedDir,
+		RemoteURL: "https://example.com/pricing.json",
+		HashURL:   "https://example.com/pricing.sha256",
+	}}, remote)
+	svc.pricingData = map[string]*LiteLLMModelPricing{
+		"local-model": {InputCostPerToken: 1e-6},
+	}
+	svc.localHash = "old-anchor"
+
+	err := svc.downloadPricingData()
+	require.ErrorContains(t, err, "create pricing data directory")
+	require.Equal(t, "old-anchor", svc.localHash)
+	require.Contains(t, svc.pricingData, "local-model")
+	require.NotContains(t, svc.pricingData, "remote-model")
+
+	svc.cfg.Pricing.DataDir = t.TempDir()
+	require.NoError(t, svc.downloadPricingData())
+	require.Equal(t, 2, remote.downloads)
+	require.Equal(t, newHash, svc.localHash)
+	require.Contains(t, svc.pricingData, "remote-model")
+	saved, err := os.ReadFile(svc.getPricingFilePath())
+	require.NoError(t, err)
+	require.Equal(t, newBody, string(saved))
+}
+
+func TestPricingDownloadHashSaveFailureKeepsAnchorAndRetries(t *testing.T) {
+	newBody := `{` + hotReloadModelJSON("remote-model", 3e-6, 6e-6) + `}`
+	newHash := fmt.Sprintf("%x", sha256.Sum256([]byte(newBody)))
+	remote := &stubPricingRemoteClient{body: newBody, hash: newHash}
+	svc := NewPricingService(&config.Config{Pricing: config.PricingConfig{
+		DataDir:   t.TempDir(),
+		RemoteURL: "https://example.com/pricing.json",
+		HashURL:   "https://example.com/pricing.sha256",
+	}}, remote)
+	require.NoError(t, os.Mkdir(svc.getHashFilePath(), 0755))
+	svc.pricingData = map[string]*LiteLLMModelPricing{
+		"local-model": {InputCostPerToken: 1e-6},
+	}
+	svc.localHash = "old-anchor"
+	oldPricing := []byte(`{"local-model":{"input_cost_per_token":1e-6}}`)
+	require.NoError(t, os.WriteFile(svc.getPricingFilePath(), oldPricing, 0644))
+
+	err := svc.downloadPricingData()
+	require.ErrorContains(t, err, "replace pricing hash")
+	require.Equal(t, "old-anchor", svc.localHash)
+	require.Contains(t, svc.pricingData, "local-model")
+	require.NotContains(t, svc.pricingData, "remote-model")
+	saved, err := os.ReadFile(svc.getPricingFilePath())
+	require.NoError(t, err)
+	require.Equal(t, oldPricing, saved, "哈希文件失败前不得覆盖磁盘价格缓存")
+
+	require.NoError(t, os.Remove(svc.getHashFilePath()))
+	require.NoError(t, svc.downloadPricingData())
+	require.Equal(t, 2, remote.downloads)
+	require.Equal(t, newHash, svc.localHash)
+	require.Contains(t, svc.pricingData, "remote-model")
 }

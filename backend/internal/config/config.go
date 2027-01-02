@@ -1995,6 +1995,9 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	if err := viper.BindEnv("server.enable_server_timing", "ENABLE_SERVER_TIMING"); err != nil {
 		return nil, fmt.Errorf("bind ENABLE_SERVER_TIMING: %w", err)
 	}
+	if err := viper.BindEnv("pricing.data_dir", "PRICING_DATA_DIR"); err != nil {
+		return nil, fmt.Errorf("bind PRICING_DATA_DIR: %w", err)
+	}
 
 	// []string 无法被 mapstructure 从环境变量字符串直接反序列化，这里显式解析逗号分隔的主机白名单。
 	if raw, ok := os.LookupEnv("GATEWAY_UPSTREAM_GZIP_REQUEST_HOSTS"); ok {
@@ -2025,6 +2028,14 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	var cfg Config
 	if err := viper.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshal config error: %w", err)
+	}
+	// A blank data_dir is the documented way to follow DATA_DIR. YAML's
+	// explicit empty scalar otherwise overrides Viper's default.
+	if strings.TrimSpace(cfg.Pricing.DataDir) == "" {
+		cfg.Pricing.DataDir = strings.TrimSpace(os.Getenv("DATA_DIR"))
+		if cfg.Pricing.DataDir == "" {
+			cfg.Pricing.DataDir = "./data"
+		}
 	}
 	if trustedProxiesEnvConfigured {
 		cfg.Server.TrustedProxies = normalizeStringSlice(strings.Split(trustedProxiesEnv, ","))
@@ -2533,7 +2544,15 @@ func setDefaults() {
 	// Pricing - 从 model-price-repo main 分支同步模型定价和上下文窗口数据
 	viper.SetDefault("pricing.remote_url", "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.json")
 	viper.SetDefault("pricing.hash_url", "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.sha256")
-	viper.SetDefault("pricing.data_dir", "./data")
+	// Keep pricing snapshots alongside the native service's other DATA_DIR
+	// state by default. Containers without DATA_DIR retain the historical
+	// ./data location, while an explicit pricing.data_dir or PRICING_DATA_DIR
+	// still overrides this default through Viper's normal precedence.
+	pricingDataDir := strings.TrimSpace(os.Getenv("DATA_DIR"))
+	if pricingDataDir == "" {
+		pricingDataDir = "./data"
+	}
+	viper.SetDefault("pricing.data_dir", pricingDataDir)
 	viper.SetDefault("pricing.fallback_file", "./resources/model-pricing/model_prices_and_context_window.json")
 	viper.SetDefault("pricing.override_file", "")
 	viper.SetDefault("pricing.update_interval_hours", 24)

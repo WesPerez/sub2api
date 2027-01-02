@@ -21,6 +21,7 @@ func resetViperWithJWTSecret(t *testing.T) {
 	t.Cleanup(viper.Reset)
 	t.Setenv("CONFIG_FILE", "")
 	t.Setenv("DATA_DIR", "")
+	t.Setenv("PRICING_DATA_DIR", "")
 	t.Setenv("JWT_SECRET", strings.Repeat("x", 32))
 	stubMemoryLimit(t, 0)
 }
@@ -115,6 +116,66 @@ func TestLoadDefaultModelsListReadMaxBytes(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.Equal(t, DefaultModelsListReadMaxBytes, cfg.Gateway.ModelsListReadMaxBytes)
+}
+
+func TestLoadPricingDataDirDefaultsToDataDirAndAllowsOverrides(t *testing.T) {
+	t.Run("DATA_DIR is the default when set", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("DATA_DIR", filepath.Join(t.TempDir(), "native-state"))
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, os.Getenv("DATA_DIR"), cfg.Pricing.DataDir)
+	})
+
+	t.Run("historical default remains when DATA_DIR is unset", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, "./data", cfg.Pricing.DataDir)
+	})
+
+	t.Run("explicit pricing environment overrides DATA_DIR", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("DATA_DIR", filepath.Join(t.TempDir(), "native-state"))
+		t.Setenv("PRICING_DATA_DIR", filepath.Join(t.TempDir(), "pricing-state"))
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, os.Getenv("PRICING_DATA_DIR"), cfg.Pricing.DataDir)
+	})
+
+	t.Run("explicit pricing environment overrides config", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("DATA_DIR", filepath.Join(t.TempDir(), "native-state"))
+		configFile := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(configFile, []byte("pricing:\n  data_dir: /srv/configured\n"), 0o600))
+		t.Setenv("CONFIG_FILE", configFile)
+		t.Setenv("PRICING_DATA_DIR", filepath.Join(t.TempDir(), "pricing-state"))
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, os.Getenv("PRICING_DATA_DIR"), cfg.Pricing.DataDir)
+	})
+
+	t.Run("blank config value follows DATA_DIR", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("DATA_DIR", filepath.Join(t.TempDir(), "native-state"))
+		configFile := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(configFile, []byte("pricing:\n  data_dir: ''\n"), 0o600))
+		t.Setenv("CONFIG_FILE", configFile)
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, os.Getenv("DATA_DIR"), cfg.Pricing.DataDir)
+	})
+
+	t.Run("explicit config value overrides DATA_DIR", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("DATA_DIR", filepath.Join(t.TempDir(), "native-state"))
+		configFile := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(configFile, []byte("pricing:\n  data_dir: /srv/pricing\n"), 0o600))
+		t.Setenv("CONFIG_FILE", configFile)
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, "/srv/pricing", cfg.Pricing.DataDir)
+	})
 }
 
 func TestLoadImageTaskResultTTLSupportsDefaultAndEnvironmentOverride(t *testing.T) {
@@ -553,6 +614,7 @@ func TestLoadForBootstrapAllowsMissingJWTSecret(t *testing.T) {
 	t.Cleanup(viper.Reset)
 	t.Setenv("CONFIG_FILE", "")
 	t.Setenv("DATA_DIR", "")
+	t.Setenv("PRICING_DATA_DIR", "")
 	t.Setenv("JWT_SECRET", "")
 
 	cfg, err := LoadForBootstrap()

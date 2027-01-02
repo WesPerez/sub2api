@@ -1225,9 +1225,11 @@ pricing:
   # Hash verification URL (optional)
   # 哈希校验 URL（可选）
   hash_url: "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/refs/heads/main//model_prices_and_context_window.sha256"
-  # Local data directory for caching
-  # 本地数据缓存目录
-  data_dir: "./data"
+  # Local data directory for caching. Leave empty to use DATA_DIR, falling back
+  # to ./data when DATA_DIR is unset. PRICING_DATA_DIR overrides this value.
+  # 本地数据缓存目录。留空时使用 DATA_DIR；未设置 DATA_DIR 时回退到 ./data。
+  # PRICING_DATA_DIR 环境变量优先级更高。
+  data_dir: ""
   # Fallback pricing file: fills in models missing from the catalog. Edits are
   # detected by content hash at the next hash check and reloaded without restart.
   # 备用定价文件：只补目录缺失的模型。修改后在下一次哈希检查时按内容哈希自动重载，无需重启。

@@ -686,10 +686,10 @@ func (s *PricingService) downloadPricingData() error {
 	}
 
 	// 保存到本地文件
-	pricingFile := s.getPricingFilePath()
-	if err := os.WriteFile(pricingFile, body, 0644); err != nil {
-		logger.LegacyPrintf("service.pricing", "[Pricing] Failed to save file: %v", err)
+	if err := os.MkdirAll(s.cfg.Pricing.DataDir, 0755); err != nil {
+		return fmt.Errorf("create pricing data directory: %w", err)
 	}
+	pricingFile := s.getPricingFilePath()
 
 	// 只有远程哈希与下载正文一致时才将其作为同步锚点。
 	// 不匹配时保留正文哈希，让下一轮同步重试，避免旧数据被误标为最新。
@@ -698,8 +698,24 @@ func (s *PricingService) downloadPricingData() error {
 		syncHash = remoteHash
 	}
 	hashFile := s.getHashFilePath()
-	if err := os.WriteFile(hashFile, []byte(syncHash+"\n"), 0644); err != nil {
-		logger.LegacyPrintf("service.pricing", "[Pricing] Failed to save hash: %v", err)
+	pricingTemp, err := writePricingTempFile(pricingFile, body)
+	if err != nil {
+		return fmt.Errorf("save pricing data: %w", err)
+	}
+	defer func() { _ = os.Remove(pricingTemp) }()
+	hashTemp, err := writePricingTempFile(hashFile, []byte(syncHash+"\n"))
+	if err != nil {
+		return fmt.Errorf("save pricing hash: %w", err)
+	}
+	defer func() { _ = os.Remove(hashTemp) }()
+	// Replace the anchor first: if this fails, the catalog file and in-memory
+	// snapshot remain untouched. A later catalog replace failure is retried on
+	// the next sync because localHash is not advanced until both succeed.
+	if err := os.Rename(hashTemp, hashFile); err != nil {
+		return fmt.Errorf("replace pricing hash: %w", err)
+	}
+	if err := os.Rename(pricingTemp, pricingFile); err != nil {
+		return fmt.Errorf("replace pricing data: %w", err)
 	}
 
 	// 更新内存数据
@@ -713,6 +729,35 @@ func (s *PricingService) downloadPricingData() error {
 
 	logger.LegacyPrintf("service.pricing", "[Pricing] Downloaded %d models successfully", len(data))
 	return nil
+}
+
+func writePricingTempFile(target string, body []byte) (string, error) {
+	temp, err := os.CreateTemp(filepath.Dir(target), ".pricing-*")
+	if err != nil {
+		return "", err
+	}
+	tempPath := temp.Name()
+	committed := false
+	defer func() {
+		_ = temp.Close()
+		if !committed {
+			_ = os.Remove(tempPath)
+		}
+	}()
+	if _, err := temp.Write(body); err != nil {
+		return "", err
+	}
+	if err := temp.Chmod(0644); err != nil {
+		return "", err
+	}
+	if err := temp.Sync(); err != nil {
+		return "", err
+	}
+	if err := temp.Close(); err != nil {
+		return "", err
+	}
+	committed = true
+	return tempPath, nil
 }
 
 // parsePricingData 解析价格数据（处理各种格式）
